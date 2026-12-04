@@ -141,9 +141,9 @@ def wine_numpy_guard():
 
 
 def engine_of(voice):
-    """('edge' | 'kokoro' | 'google' | 'openai', id) for a voice id."""
+    """('edge' | 'kokoro' | 'google' | 'openai' | 'eleven' | 'chatterbox', id) for a voice id."""
     v = (voice or "").strip()
-    for eng in ("kokoro", "google", "openai", "eleven"):
+    for eng in ("kokoro", "google", "openai", "eleven", "chatterbox"):
         if v.lower().startswith(eng + ":"):
             return eng, v.split(":", 1)[1]
     return "edge", v or "en-GB-RyanNeural"
@@ -286,7 +286,7 @@ class BroadcastAudio(BaseAudio):
             self._queued += len(lines)
             self.current_priority = max(self.current_priority, priority) if self._playing else priority
         for ln in lines:
-            fut = self.pool.submit(self._synth, ln)
+            fut = self.pool.submit(self._synth, ln, priority)
             with self._lock:
                 self._pending = [pf for pf in self._pending if not pf[1].done()]
                 self._pending.append((gen, fut))
@@ -342,9 +342,12 @@ class BroadcastAudio(BaseAudio):
     def _voice(self, who, cfg):
         return cfg.get(f"{who}_voice") or DEFAULT_VOICE.get(who, DEFAULT_VOICE[LEAD])
 
-    def _synth(self, ln):
+    def _synth(self, ln, priority=50):
         """A sound file for one line, or None. The chosen voice first; if its service can't be reached (no
-        internet, no key), Kokoro on this PC, then Google; the caller falls back to Windows' own voice."""
+        internet, no key, a Chatterbox server that's off or too slow), Kokoro on this PC, then Google; the caller
+        falls back to Windows' own voice. priority: how big the moment is (Chatterbox sends calls and chatter to
+        different servers)."""
+        self._tls.priority = priority
         cfg = self.cfg_fn()
         if cfg.get("tts") == "off":
             return None
@@ -360,7 +363,7 @@ class BroadcastAudio(BaseAudio):
             tries = [t for t in tries if t[0] != "kokoro"] or [("google", "en-US" if us else "en-GB")]
         for k, (eng, v) in enumerate(tries):
             key = hashlib.sha1(f"{eng}|{v}|{ln.energy}|{getattr(ln, 'mood', '')}|{cfg.get('booth_tone')}|{ln.who}|{cfg.get('speech_rate', 0)}|{ln.text}".encode()).hexdigest()[:20]
-            path = os.path.join(self._tmp, key + (".wav" if eng == "kokoro" else ".mp3"))
+            path = os.path.join(self._tmp, key + (".wav" if eng in ("kokoro", "chatterbox") else ".mp3"))
             if os.path.exists(path) and os.path.getsize(path) > 0:
                 return path
             try:
@@ -421,6 +424,12 @@ class BroadcastAudio(BaseAudio):
         from .usage import METER
         eleven.synth(cfg, voice, ln.text, getattr(ln, "mood", ""), path)
         METER.speech("elevenlabs", len(ln.text))
+
+    def _synth_chatterbox(self, ln, voice, cfg, path):
+        from . import chatterbox
+        chatterbox.synth(cfg, voice, ln.text, path, energy=ln.energy, mood=getattr(ln, "mood", ""),
+                         rate=ROLE_RATE.get(ln.who, 0) + int(cfg.get("speech_rate", 0)),
+                         priority=getattr(self._tls, "priority", 50))
 
     def _synth_google(self, ln, voice, cfg, path):
         from gtts import gTTS

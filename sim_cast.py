@@ -7,6 +7,7 @@
 #   "gTTS>=2.5,<3",
 #   "kokoro-onnx>=0.4,<0.7",
 #   "openai>=1.60,<4",
+#   "anthropic>=2.17,<3",
 #   "psutil>=5.9,<8",
 #   "pywin32; sys_platform == 'win32'",
 # ]

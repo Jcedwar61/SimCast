@@ -95,6 +95,9 @@ pygame (sound playback) - GNU Lesser General Public License v2.1 (LGPL-2.1.txt),
 openai (the Python client for OpenAI, Gemini and DeepSeek) - Apache License 2.0 (Apache-2.0.txt), Copyright OpenAI,
     https://github.com/openai/openai-python
 
+anthropic (the Python client for Claude) - Apache License 2.0 (Apache-2.0.txt), Copyright Anthropic, PBC,
+    https://github.com/anthropics/anthropic-sdk-python
+
 NumPy - BSD 3-Clause License, Copyright (c) 2005-2025 NumPy Developers, https://numpy.org
 psutil - BSD 3-Clause License, Copyright (c) 2009 Jay Loden, Dave Daeschler, Giampaolo Rodola
 pywin32 - Python Software Foundation License, https://github.com/mhammond/pywin32
@@ -111,5 +114,5 @@ by hexgrad (https://huggingface.co/hexgrad/Kokoro-82M), converted to ONNX by the
 ------------------
 
 Microsoft's online speech service (the Microsoft voices), Google Translate's speech (the Google voices) and,
-with your own key, OpenAI, Google Gemini and DeepSeek. Their terms of service apply to their use. Nothing is
+with your own key, OpenAI, Google Gemini, DeepSeek, Anthropic (Claude) and ElevenLabs. Their terms of service apply to their use. Nothing is
 sent to them but the text being spoken or the race summary the AI commentators write from.

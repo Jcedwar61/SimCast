@@ -24,8 +24,8 @@ import time
 
 from . import providers
 
-ASSIST_CHOICES = ("auto", "off", "deepseek", "openai", "gemini")
-ASSIST_ORDER = ("deepseek", "openai", "gemini")     # Automatic: the first of these with a key
+ASSIST_CHOICES = ("auto", "off", "deepseek", "openai", "gemini", "anthropic")
+ASSIST_ORDER = ("deepseek", "openai", "gemini", "anthropic")     # Automatic: the first of these with a key
 REPORT_TIMEOUT = 90.0
 STORY_TIMEOUT = 60.0
 MAX_STORYLINES = 5

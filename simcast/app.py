@@ -23,7 +23,7 @@ from . import keystore, nascar, persona, providers, sims
 from .assist import ASSIST_CHOICES, assist_label
 
 APP_NAME = "SimCast"
-APP_VERSION = "1.21"
+APP_VERSION = "1.22"
 APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SimCast")
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 LOG_PATH = os.path.join(APP_DIR, "simcast.log")
@@ -51,7 +51,8 @@ DEFAULTS = {
     "volume": 0.9, "audio_out": "", "simcoach_duck": "under",
     "chatter": "normal", "focus": "balanced", "pit_reporter": True, "ai_colour": True,
     "driver_name": "", "ai_provider": "openai", "ai_fallback": True,
-    "openai_api_key": "", "gemini_api_key": "", "deepseek_api_key": "", "elevenlabs_api_key": "",
+    "openai_api_key": "", "gemini_api_key": "", "deepseek_api_key": "", "anthropic_api_key": "",
+    "elevenlabs_api_key": "", "anthropic_model": "auto", "chatterbox_url": "", "chatterbox_url2": "",
     "openai_model": "auto", "gemini_model": "auto", "deepseek_model": "auto", "openai_tts_model": "auto",
     "f1_port": 20777, "dr2_port": 20779, "forza_port": 5300, "udp_share_simhub": True, "game_setup": True, "guide_seen": False,
     "captions": False, "captions_pos": None, "window": None,
@@ -83,13 +84,13 @@ def style_of(cfg):
 
 
 CHOICES = {"tts": ("on", "off"), "chatter": ("quiet", "normal", "chatty"),
-           "focus": ("field", "balanced", "me"), "ai_provider": ("openai", "gemini", "deepseek"),
+           "focus": ("field", "balanced", "me"), "ai_provider": tuple(providers.AI_PROVIDERS),
            "simcoach_duck": tuple(DUCK_LEVELS), "booth_tone": persona.TONES, "banter": persona.BANTER,
            "driver_pronouns": persona.PRONOUN_CHOICES, "ai_convo": providers.CONVO_CHOICES,
            "ai_assist": ASSIST_CHOICES,
            "drive_mode": ("stream", "driver"), "nascar": nascar.CHOICES,
            "history_spoilers": ("after", "always", "never")}
-SECRET_KEYS = ("openai_api_key", "gemini_api_key", "deepseek_api_key", "elevenlabs_api_key")
+SECRET_KEYS = ("openai_api_key", "gemini_api_key", "deepseek_api_key", "anthropic_api_key", "elevenlabs_api_key")
 
 
 def load_config(path=None):
@@ -136,6 +137,9 @@ def clean_config(cfg):
     except (TypeError, ValueError):
         cfg["obs_port"] = 8686
     cfg["twitch_channel"] = str(cfg.get("twitch_channel") or "").strip()[:80]
+    from .chatterbox import norm_url
+    for k in ("chatterbox_url", "chatterbox_url2"):
+        cfg[k] = norm_url(str(cfg.get(k) or "")[:200])
     try:
         cfg["recap_offset"] = max(0, min(36000, int(cfg.get("recap_offset") or 0)))
     except (TypeError, ValueError):
@@ -190,8 +194,9 @@ class SimCast:
                                           label_fn=providers.convo_label, log=log) if booth else None
         if booth:
             providers.detect_in_background(self.cfg, log=log)
-            from . import eleven
+            from . import chatterbox, eleven
             eleven.fetch_in_background(self.cfg, log=log)
+            chatterbox.fetch_in_background(self.cfg, log=log)
         self.director = Director(self.tracker, self.audio, self.config, booth=self.booth, log=log,
                                  convo_booth=self.convo_booth)
         self.memory = Memory(os.path.join(APP_DIR, "memory.json"), log=log) if save else None
@@ -246,6 +251,9 @@ class SimCast:
         if self.booth is not None and (changes or {}).get("elevenlabs_api_key"):
             from . import eleven
             eleven.fetch_in_background(self.cfg, log=self.log)
+        if self.booth is not None and any(k in (changes or {}) for k in ("chatterbox_url", "chatterbox_url2")):
+            from . import chatterbox
+            chatterbox.fetch_in_background(self.cfg, log=self.log)
         if self.booth is not None and any(k in SECRET_KEYS for k in (changes or {})):
             providers.detect_in_background(self.cfg, log=self.log)
 
