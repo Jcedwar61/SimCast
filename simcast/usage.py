@@ -11,7 +11,8 @@ import threading
 import time
 
 # $ per 1M tokens (input, output) / per 1M characters. Rough; edit in Settings > AI.
-DEFAULT_RATES = "openai 2/8, gemini 0.3/2.5, deepseek 0.3/1.2, openai-voice 15, elevenlabs 40"
+# anthropic: Claude Opus 5.5 (Sonnet 5.5 is 2/10, Haiku 5.5 0.1/0.5).
+DEFAULT_RATES = "openai 2/8, gemini 0.3/2.5, deepseek 0.3/1.2, anthropic 4/20, openai-voice 15, elevenlabs 40"
 
 
 def parse_rates(text):
@@ -75,7 +76,8 @@ class Meter:
         if not race and self.last_race is None:
             return "Nothing paid for has been used yet."
         bits = []
-        names = {"openai": "OpenAI", "gemini": "Gemini", "deepseek": "DeepSeek", "openai-voice": "OpenAI voices",
+        names = {"openai": "OpenAI", "gemini": "Gemini", "deepseek": "DeepSeek", "anthropic": "Claude",
+                 "openai-voice": "OpenAI voices",
                  "elevenlabs": "ElevenLabs"}
         for k, (a, b) in sorted(race.items()):
             bits.append(f"{names.get(k, k)} {a / 1000:.1f}k chars" if b == 0 and "voice" in k or k == "elevenlabs"

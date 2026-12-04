@@ -11,7 +11,7 @@ import tempfile
 from _common import REPO, check, done
 
 os.environ["APPDATA"] = tempfile.mkdtemp(prefix="simcast-test-")
-for _k in ("OPENAI_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY"):
+for _k in ("OPENAI_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY"):
     os.environ.pop(_k, None)                         # a real key in the shell must never be used by the tests
 sys.path.insert(0, REPO)
 from simcast import sims as sc                        # noqa: E402  (SimCast's own readers: no SimCoach)
@@ -2085,6 +2085,259 @@ assist.SYNC = False
 # ---------------------------------------------------------------- API keys at rest (keystore.py)
 from simcast import keystore                              # noqa: E402
 from simcast.app import load_config, save_config          # noqa: E402
+
+# ---------------------------------------------------------------- Claude (Anthropic), with a stand-in SDK
+import types  # noqa: E402
+from simcast import claude  # noqa: E402
+
+fa = types.ModuleType("anthropic")
+
+
+class _FAPIError(Exception):
+    def __init__(self, msg="", status_code=None, type_=None):
+        super().__init__(msg)
+        self.status_code, self.type = status_code, type_
+
+
+for _n, _base in (("APIStatusError", _FAPIError), ("APIConnectionError", _FAPIError)):
+    setattr(fa, _n, type(_n, (_base,), {}))
+for _n in ("BadRequestError", "AuthenticationError", "PermissionDeniedError", "NotFoundError", "RateLimitError",
+           "InternalServerError"):
+    setattr(fa, _n, type(_n, (fa.APIStatusError,), {}))
+fa.APIError, fa.APITimeoutError = _FAPIError, type("APITimeoutError", (fa.APIConnectionError,), {})
+fake_claude = {"calls": [], "stop": "end_turn", "text": "ready", "refuse_effort": False, "pieces": ["Into ", "the lead!"]}
+
+
+def _fmsg(text, stop):
+    return types.SimpleNamespace(content=[types.SimpleNamespace(type="thinking", thinking=""),
+                                          types.SimpleNamespace(type="text", text=text)] if text else [],
+                                 stop_reason=stop, usage=types.SimpleNamespace(input_tokens=40, output_tokens=7))
+
+
+class _FMessages:
+    def create(self, **kw):
+        fake_claude["calls"].append(kw)
+        if fake_claude["refuse_effort"] and "output_config" in kw:
+            raise fa.BadRequestError("output_config.effort: Extra inputs are not permitted", 400)
+        return _fmsg(fake_claude["text"], fake_claude["stop"])
+
+    def stream(self, **kw):
+        fake_claude["calls"].append(dict(kw, _stream=True))
+
+        class S:
+            text_stream = iter(fake_claude["pieces"])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def get_final_message(self):
+                return _fmsg("".join(fake_claude["pieces"]), fake_claude["stop"])
+        return S()
+
+
+class _FClient:
+    def __init__(self, api_key=None, timeout=None, max_retries=None):
+        self.key, self.max_retries = api_key, max_retries
+        self.beta = types.SimpleNamespace(messages=_FMessages())
+        self.models = types.SimpleNamespace(list=lambda: [
+            types.SimpleNamespace(id="claude-haiku-5-5", created_at=1.0e9),
+            types.SimpleNamespace(id="claude-sonnet-5-5", created_at=1.1e9),
+            types.SimpleNamespace(id="claude-opus-5-5", created_at=1.2e9),
+            types.SimpleNamespace(id="claude-opus-9-preview", created_at=1.3e9)])
+
+    def with_options(self, **kw):
+        return self
+
+
+fa.Anthropic = _FClient
+_real_anthropic = sys.modules.get("anthropic")
+sys.modules["anthropic"] = fa
+claude._CLIENTS.clear()
+try:
+    sysm, turns = claude.split_messages([{"role": "system", "content": "Be brief."}, {"role": "assistant", "content": "a"},
+                                         {"role": "assistant", "content": "b"}, {"role": "system", "content": "No swearing."}])
+    check(sysm == "Be brief.\n\nNo swearing." and turns[0] == {"role": "user", "content": "Go ahead."} and
+          turns[1] == {"role": "assistant", "content": "a\n\nb"} and turns[-1]["role"] == "user",
+          f"Claude: system messages become `system`, turns alternate, start and end with the user ({turns})")
+    msgs = [{"role": "system", "content": "You are a commentator."}, {"role": "user", "content": "Go."}]
+    out = providers.openai_chat("sk-ant", "claude-opus-5-5", msgs, max_tokens=300, provider="anthropic")
+    kw = fake_claude["calls"][-1]
+    check(out == "ready" and kw["model"] == "claude-opus-5-5" and kw["system"] == "You are a commentator." and
+          kw["messages"] == [{"role": "user", "content": "Go."}] and kw["output_config"] == {"effort": "low"} and
+          kw["fallbacks"] == "default" and kw["betas"] == ["server-side-fallback-2026-07-01"] and
+          kw["max_tokens"] >= 4096, f"Claude: low effort, server-side fallback, room for thinking ({kw})")
+    providers.openai_chat("sk-ant", "claude-haiku-5-5", msgs, provider="anthropic")
+    check("fallbacks" not in fake_claude["calls"][-1] and "betas" not in fake_claude["calls"][-1],
+          "Claude: no fallback parameter for Haiku (it has no server-side fallback)")
+    for stop, said in (("refusal", "declined"), ("max_tokens", "ran out of room")):
+        fake_claude["stop"] = stop
+        try:
+            providers.openai_chat("sk-ant", "claude-opus-5-5", msgs, provider="anthropic")
+            got = "nothing raised"
+        except providers.OpenAIReplyError as e:
+            got = str(e)
+        check(said in got, f"Claude: stop_reason {stop} is never spoken as a reply ({got})")
+    fake_claude["stop"], fake_claude["refuse_effort"] = "end_turn", True
+    check(claude.chat("sk-ant", "claude-old-1", msgs) == "ready" and ("claude-old-1", "effort") in claude._NO_OPTION and
+          "output_config" not in fake_claude["calls"][-1], "Claude: a model that refuses effort is asked again without it")
+    fake_claude["refuse_effort"] = False
+    acfg = dict(DEFAULTS, ai_provider="anthropic", anthropic_api_key="sk-ant")
+    pieces = []
+    streamed = providers.ai_chat_stream(acfg, msgs, pieces.append)
+    check(streamed == "Into the lead!" and pieces == ["Into ", "the lead!"] and fake_claude["calls"][-1].get("_stream")
+          and fake_claude["calls"][-1]["fallbacks"] == "default", "Claude: replies stream, with the same settings")
+    found = providers.detect_models(acfg, "anthropic")
+    check(found["chat"][:3] == ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] and
+          "claude-opus-9-preview" in found["chat"], f"Claude: the key's models, Opus 5.5 first ({found['chat']})")
+    check(providers.best_model(acfg, "anthropic", "react") == "claude-opus-5-5" and
+          providers.rank_for(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"], "convo")[0] == "claude-opus-5-5"
+          and providers.ai_label(acfg) == "Claude claude-opus-5-5", "Claude: Opus 5.5 for reactions and conversations")
+    for err, said in ((fa.AuthenticationError("bad", 401), "didn't accept the API key"),
+                      (fa.BadRequestError("Your credit balance is too low", 400), "out of credit"),
+                      (fa.APIStatusError("Overloaded", 529, "overloaded_error"), "overloaded"),
+                      (fa.APITimeoutError("timed out"), "Can't reach Claude"),
+                      (fa.NotFoundError("model", 404), "couldn't find that model")):
+        check(said in providers.openai_problem(err, "anthropic"),
+              f"Claude: {type(err).__name__} is explained ({providers.openai_problem(err, 'anthropic')})")
+    check(providers._ai_transient(fa.RateLimitError("slow down", 429)) and
+          providers._ai_transient(fa.APIStatusError("Overloaded", 529)) and
+          not providers._ai_transient(fa.AuthenticationError("bad", 401)),
+          "Claude: rate limits and overloads move on to another provider, a bad key doesn't")
+    from simcast.usage import METER, Meter  # noqa: E402
+    check("Claude" in METER.summary() and Meter.cost({"anthropic": [1_000_000, 0]}) == 4.0,
+          "Claude: tokens counted and priced")
+    kr = assist.test_keys(dict(DEFAULTS, anthropic_api_key="sk-ant"), chat_fn=lambda p, k, m: None)
+    check(kr == {"anthropic": (True, "Claude: working (claude-opus-5-5)")}, f"Claude: Test keys checks it ({kr})")
+    check(clean_config(dict(DEFAULTS, ai_provider="anthropic", ai_convo="anthropic",
+                            ai_assist="anthropic"))["ai_provider"] == "anthropic" and
+          "anthropic_api_key" in __import__("simcast.app", fromlist=["SECRET_KEYS"]).SECRET_KEYS,
+          "Claude: a provider in Settings, its key encrypted like the others")
+finally:
+    claude._CLIENTS.clear()
+    if _real_anthropic is None:
+        sys.modules.pop("anthropic", None)
+    else:
+        sys.modules["anthropic"] = _real_anthropic
+
+# ---------------------------------------------------------------- Chatterbox, against stand-in local servers
+import threading  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+from simcast import chatterbox  # noqa: E402
+
+cb_seen = []
+
+
+def _cb_handler(name, plain_only, voices):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, data, ctype):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if voices is not None and self.path == "/v1/audio/voices":
+                return self._send(200, json.dumps(voices).encode(), "application/json")
+            self._send(404, b"{}", "application/json")
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            cb_seen.append((name, self.path, body))
+            if plain_only and "exaggeration" in body:
+                return self._send(422, b'{"detail": "extra fields not permitted"}', "application/json")
+            self._send(200, b"RIFF\x24\x00\x00\x00WAVEfake", "audio/wav")
+    return H
+
+
+cb_servers = []
+for _name, _plain, _voices in (("gpu", False, {"voices": [{"name": "Emily.wav"}, {"name": "Rory_Irish"}]}),
+                               ("cpu", True, None)):
+    _srv = ThreadingHTTPServer(("127.0.0.1", 0), _cb_handler(_name, _plain, _voices))
+    threading.Thread(target=_srv.serve_forever, daemon=True).start()
+    cb_servers.append(_srv)
+gpu_url, cpu_url = (f"http://127.0.0.1:{s_.server_port}" for s_ in cb_servers)
+chatterbox.reset()
+check(chatterbox.norm_url("localhost:8004/") == "http://localhost:8004" and
+      chatterbox.norm_url("http://127.0.0.1:4123/v1") == "http://127.0.0.1:4123" and chatterbox.norm_url(" ") == "",
+      "Chatterbox: a server address typed any way works")
+ccfg = clean_config(dict(DEFAULTS, chatterbox_url=gpu_url.replace("http://", "") + "/", chatterbox_url2=cpu_url,
+                         booth_tone="broadcast"))
+check(ccfg["chatterbox_url"] == gpu_url and chatterbox.servers(ccfg) == [gpu_url, cpu_url],
+      "Chatterbox: the main and the second server from Settings")
+check(chatterbox.voices(dict(DEFAULTS)) == [] and
+      chatterbox.voices(ccfg) == [("Default voice - Chatterbox (your server)", "chatterbox:default")],
+      "Chatterbox: no server, no voices; a server, its default voice at least")
+cv = chatterbox.fetch_voices(ccfg)
+check([v for _, v in cv] == ["chatterbox:default", "chatterbox:Emily.wav", "chatterbox:Rory_Irish"] and
+      cv[1][0] == "Emily - Chatterbox (your server)" and chatterbox.voices(ccfg) == cv,
+      f"Chatterbox: the server's voices are listed ({cv})")
+check(chatterbox.delivery(ccfg, 0, "") == (0.5, 0.5, 1.0) and
+      chatterbox.delivery(dict(ccfg, booth_tone="unhinged"), 3, "thrilled", 6) == (1.2, 0.25, 1.06),
+      f"Chatterbox: calm lines plain, big moments in a loud booth full of feeling "
+      f"({chatterbox.delivery(dict(ccfg, booth_tone='unhinged'), 3, 'thrilled', 6)})")
+cb_wav = os.path.join(tempfile.mkdtemp(), "line.wav")
+check(chatterbox.synth(ccfg, "Emily.wav", "Into the lead!", cb_wav, energy=3, mood="excited", priority=90) == gpu_url
+      and cb_seen[-1][0] == "gpu" and cb_seen[-1][1] == "/v1/audio/speech" and cb_seen[-1][2]["voice"] == "Emily.wav"
+      and cb_seen[-1][2]["exaggeration"] > 0.5 and cb_seen[-1][2]["response_format"] == "wav"
+      and open(cb_wav, "rb").read().startswith(b"RIFF"), f"Chatterbox: a big call goes to the main server ({cb_seen[-1]})")
+n0 = len(cb_seen)
+check(chatterbox.synth(ccfg, "default", "Quiet out there.", cb_wav, priority=20) == cpu_url and
+      [c[0] for c in cb_seen[n0:]] == ["cpu", "cpu"] and "exaggeration" not in cb_seen[-1][2] and
+      cb_seen[-1][2]["voice"] == "alloy", "Chatterbox: chatter goes to the second server, sent plain when it "
+                                          "doesn't take the extra settings")
+n0 = len(cb_seen)
+chatterbox.synth(ccfg, "default", "Still quiet.", cb_wav, priority=20)
+check(len(cb_seen) == n0 + 1 and "exaggeration" not in cb_seen[-1][2], "Chatterbox: ... and that's remembered")
+chatterbox.synth(ccfg, "default", "Lights out!", cb_wav, priority=90)
+check(cb_seen[-1][0] == "gpu" and "voice" not in cb_seen[-1][2] and "exaggeration" in cb_seen[-1][2],
+      "Chatterbox: the default voice is the server's own (no voice sent)")
+chatterbox._busy[cpu_url] = 1
+check(chatterbox.route(ccfg, 20) == [gpu_url, cpu_url] and chatterbox.route(ccfg, 90) == [gpu_url, cpu_url],
+      "Chatterbox: chatter moves to the main server while the second one is busy")
+chatterbox._busy[cpu_url] = 0
+cb_servers[1].shutdown()
+cb_servers[1].server_close()
+check(chatterbox.synth(ccfg, "default", "Anyone there?", cb_wav, priority=20) == gpu_url and
+      chatterbox.route(ccfg, 20) == [gpu_url], "Chatterbox: a server that's off is skipped, and left alone a while")
+cb_servers[0].shutdown()
+cb_servers[0].server_close()
+chatterbox._down.clear()
+try:
+    chatterbox.synth(ccfg, "default", "Hello?", cb_wav, priority=90)
+    cb_err = "nothing raised"
+except Exception as e:
+    cb_err = type(e).__name__
+check(cb_err != "nothing raised", f"Chatterbox: with both servers off the line fails ({cb_err}) ...")
+check(audio_mod.engine_of("chatterbox:Emily.wav") == ("chatterbox", "Emily.wav"), "Chatterbox: its voice ids")
+cb_audio = audio_mod.BroadcastAudio.__new__(audio_mod.BroadcastAudio)
+cb_audio.cfg_fn = lambda: dict(ccfg, lead_voice="chatterbox:Emily.wav")
+cb_audio._tmp, cb_audio.log, cb_audio.engine_note = tempfile.mkdtemp(), (lambda m: None), ""
+spoke = []
+
+
+def _stub_kokoro(ln, voice, cfg, path):
+    spoke.append(voice)
+    with open(path, "wb") as fh:
+        fh.write(b"RIFFkokoro")
+
+
+cb_audio._synth_kokoro = _stub_kokoro
+_real_usable, audio_mod.kokoro_usable = audio_mod.kokoro_usable, (lambda: True)
+try:
+    from simcast.writer import Line  # noqa: E402
+    got = cb_audio._synth(Line("lead", "Hello?", 2), 90)
+finally:
+    audio_mod.kokoro_usable = _real_usable
+check(got and got.endswith(".wav") and spoke and "chatterbox" in cb_audio.engine_note,
+      f"Chatterbox: ... and Kokoro says it instead ({cb_audio.engine_note})")
+chatterbox.reset()
 
 kpath = os.path.join(tempfile.mkdtemp(), "config.json")
 save_config(dict(DEFAULTS, openai_api_key="sk-plain"), kpath)

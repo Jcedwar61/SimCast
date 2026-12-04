@@ -24,6 +24,19 @@ each other: while SimCoach's coach or crew speaks, the booth drops under them an
 * **Linux / Steam Deck:** [install-simcast-wine.sh](install-simcast-wine.sh) installs SimCast into the sim's
   own Proton prefix (see below).
 
+### What's new in 1.22
+* **Claude joins the AI booth.** Add an Anthropic key in *Settings → AI* and Claude can call the race, write the
+  booth's conversations or the race reports, like OpenAI, Gemini and DeepSeek (and take over when one of them is
+  down). It uses Claude Opus 5.5 with light thinking, so reactions arrive while the moment is still on screen;
+  Claude Sonnet 5.5 and Claude Haiku 5.5 are quicker and cheaper if you pick them. If Claude's safety check
+  declines a request, Anthropic answers it with another Claude model in the same request.
+* **Chatterbox voices, free and on your own PC.** Run a Chatterbox server (the open-source expressive voice from
+  Resemble AI) and type its address under *Settings → Voices*: its voices join the lists, and each line's mood and
+  the size of the moment set how much emotion goes in. No key, no cost per word; your graphics card does the work.
+  A **second server** is optional (say, one on your processor's spare cores): the big calls go to the main one,
+  the chatter in quiet spells to the second, and either takes over when the other is busy or off. A line that
+  isn't ready in time is spoken by Kokoro.
+
 ### What's new in 1.21
 * **Timed races get their finish.** In a race against the clock (most ACC races, timed iRacing and Assetto Corsa
   races) the booth now calls the last lap and the winner whoever wins it, with the podium, the wrap-up and the recap.
@@ -310,16 +323,18 @@ make (the shared memory setting in Automobilista 2 and Project CARS, Forza's Dat
 * **OpenAI** voices (with your OpenAI key): every line is spoken with its own direction and feeling.
 * **ElevenLabs** voices (with your ElevenLabs key): the voices on your account, the most emotional of all; each
   line's mood goes in as a cue (*[excited]*, *[sighs]*, *[laughs]*).
+* **Chatterbox** voices (with a Chatterbox server on your PC): expressive and free; the emotion of each line is
+  set by its mood and the size of the moment. A second server can take the booth's chatter.
 
-The free voices can only change pace, pitch and volume, so "angry" mostly sounds faster and louder; OpenAI and
-ElevenLabs voices carry real emotion.
+The free voices can only change pace, pitch and volume, so "angry" mostly sounds faster and louder; OpenAI,
+ElevenLabs and Chatterbox voices carry real emotion.
 
 Pick a voice for each commentator, and where it plays: **Settings → Voices → Play on** (headset, speakers,
 VR headset). If a voice's service can't be reached, the line is spoken by Kokoro, then Google, then Windows'
 own voice: the booth never goes silent.
 
 ### AI commentary (optional)
-The booth calls every moment from its own lines, instantly. Add an **OpenAI, Google Gemini or DeepSeek** key
+The booth calls every moment from its own lines, instantly. Add an **OpenAI, Google Gemini, DeepSeek or Anthropic (Claude)** key
 (Settings → AI) and the booth writes its own conversation from the live race: the analyst answers the lead's
 calls and argues with them, the pit reporter is brought in when the stops are the story, quiet spells become a real
 back-and-forth (a debate, a question, a side conversation), predictions are remembered and settled, and there's a
@@ -393,7 +408,8 @@ simcast/race.py              the race model: timing loops, gaps, overtakes, batt
 simcast/solo.py              one-car coverage and rally stages (best runs in %APPDATA%\SimCast\stages.json)
 simcast/director.py          what goes on air, when, and what gets cut off
 simcast/writer.py            the instant lines, in three voices
-simcast/ai.py, providers.py  the AI booth; OpenAI / Gemini / DeepSeek, a model for each job, streamed reactions
+simcast/ai.py, providers.py  the AI booth; OpenAI / Gemini / DeepSeek / Claude, a model for each job, streamed reactions
+simcast/claude.py            Claude, through Anthropic's own SDK
 simcast/persona.py, banter.py  pronouns, personality, emotion, sponsors, outbursts and random conversations
 simcast/cockpit.py           driving mode: quiet while the driver is busy
 simcast/hotkeys.py           keyboard and wheel-button hotkeys
@@ -401,7 +417,8 @@ simcast/memory.py, roster.py  the booth's memory across races; the league roster
 simcast/stream.py, recap.py  OBS captions page, Twitch chat; the post-race recap
 simcast/simhub.py            the SimHub link: the booth's values for the SimHub plugin, and its buttons
 simcast/eleven.py, usage.py  ElevenLabs voices; the cost estimate
-simcast/audio.py             voices (Microsoft, Kokoro, Google, OpenAI, ElevenLabs), fallback, playback, interruptions
+simcast/chatterbox.py        Chatterbox voices from local servers (main and second), routing and fallback
+simcast/audio.py             voices (Microsoft, Kokoro, Google, OpenAI, ElevenLabs, Chatterbox), fallback, playback, interruptions
 simcast/detect.py            the supported sims installed on this PC (Steam libraries, iRacing, EA app)
 simcast/gamesetup.py         EA WRC, DiRT Rally 2.0, F1 25, ACC and Assetto Corsa set up for SimCast
 simcast/gui.py, guide.py     the window, settings, captions window, the guide

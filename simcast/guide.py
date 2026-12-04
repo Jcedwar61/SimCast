@@ -98,14 +98,15 @@ Without AI, the booth calls every moment from its own lines, instantly. With an 
 The AI gets the live standings, gaps, lap times, battles and recent events, and strict rules: only facts from the data, nothing invented, no repeats.
 
 ## Keys
-Settings > AI: add a key for OpenAI, Google Gemini or DeepSeek (or more than one). Keys stay on your PC (in %APPDATA%\\SimCast\\config.json) and are never shown again. Get one at:
+Settings > AI: add a key for OpenAI, Google Gemini, DeepSeek or Anthropic Claude (or more than one). Keys stay on your PC (in %APPDATA%\\SimCast\\config.json) and are never shown again. Get one at:
 - OpenAI: platform.openai.com/api-keys
 - Google Gemini: aistudio.google.com/apikey
 - DeepSeek: platform.deepseek.com/api_keys
+- Anthropic Claude: platform.claude.com/settings/keys
 Have SimCoach? "Copy keys from SimCoach" copies them over (SimCast doesn't need SimCoach otherwise).
 
 ## Models
-Leave Model on Automatic. SimCast asks the provider which models your key can use and picks the best one for live commentary (quick replies that still read naturally). You can pick another from the list. With more than one key, SimCast moves to another provider if one is down or out of credit.
+Leave Model on Automatic. SimCast asks the provider which models your key can use and picks the best one for live commentary (quick replies that still read naturally). You can pick another from the list. Claude uses Claude Opus 5.5 at low effort (light thinking, so replies stay quick); Claude Sonnet 5.5 and Claude Haiku 5.5 are quicker and cheaper if you pick them. If Claude's safety check declines a request, Anthropic answers it with another Claude model in the same request. With more than one key, SimCast moves to another provider if one is down or out of credit.
 
 ## Off the air
 Your keys help away from the microphone too (Settings > AI > Write-ups; Automatic uses DeepSeek, the cheapest good writer, then OpenAI):
@@ -147,7 +148,7 @@ Names and voices of the three commentators, Play on (the sound device), Volume a
 Emotion depends on the voice. The free voices (Microsoft, Google, Kokoro) can only change pace, pitch and volume, so "angry" mostly sounds faster and louder. OpenAI voices are told how to say each line and carry real feeling. ElevenLabs voices carry the most: add your ElevenLabs key in Settings > Voices and the voices on your account appear in the lists; each line's mood goes in as an emotion cue ([excited], [sighs], [laughs]), and the louder the booth's personality, the looser the voice gets.
 
 ## AI
-AI commentary on or off, the provider to use first, keys, and the model. Automatic is best: it picks for each job, the quickest good model for reactions to big moments (they have seconds to arrive) and the strongest writer for conversations (they're fetched ahead of time). Cost rates: SimCast counts the tokens and voice characters each race uses and shows a rough cost under the keys (and in the recap), with a 30-minute estimate at the current rate. The default rates may be out of date; type your own as "openai 2/8, deepseek 0.3/1.2, elevenlabs 40" (dollars per million tokens in/out, or per million characters for voices). Conversations: a second AI (DeepSeek, Gemini or OpenAI) that writes the booth's conversations alongside the first, so the chat keeps flowing while big moments are answered; Automatic uses DeepSeek, or another provider, when it has a key. Write-ups: the provider for the jobs off the air (race reports, season storylines); Off turns them off. Test keys checks every key you've added.
+AI commentary on or off, the provider to use first, keys, and the model. Automatic is best: it picks for each job, the quickest good model for reactions to big moments (they have seconds to arrive) and the strongest writer for conversations (they're fetched ahead of time). Cost rates: SimCast counts the tokens and voice characters each race uses and shows a rough cost under the keys (and in the recap), with a 30-minute estimate at the current rate. The default rates may be out of date; type your own as "openai 2/8, deepseek 0.3/1.2, elevenlabs 40" (dollars per million tokens in/out, or per million characters for voices). Conversations: a second AI (DeepSeek, Gemini, OpenAI or Claude) that writes the booth's conversations alongside the first, so the chat keeps flowing while big moments are answered; Automatic uses DeepSeek, or another provider, when it has a key. Write-ups: the provider for the jobs off the air (race reports, season storylines); Off turns them off. Test keys checks every key you've added.
 
 ## Sims
 - Set up games automatically (EA WRC, DiRT Rally 2.0, ACC).

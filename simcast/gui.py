@@ -40,12 +40,12 @@ TONE_LABELS = {"broadcast": "Professional", "loose": "Loose", "unhinged": "Unhin
 BANTER_LABELS = {"rare": "Rarely", "normal": "Sometimes", "lots": "Whenever there's time"}
 DRIVE_LABELS = {"stream": "Stream", "driver": "Driving"}
 CONVO_LABELS = {"auto": "Automatic (a second provider with a key)", "same": "The same as above",
-                "openai": "OpenAI", "gemini": "Google Gemini", "deepseek": "DeepSeek"}
+                "openai": "OpenAI", "gemini": "Google Gemini", "deepseek": "DeepSeek", "anthropic": "Anthropic Claude"}
 NASCAR_LABELS = {"auto": "Automatic", "on": "On", "off": "Off"}
 PRONOUN_LABELS = {"auto": "From my name", "he": "He", "she": "She", "they": "They"}
-PROVIDERS = {"openai": "OpenAI", "gemini": "Google Gemini", "deepseek": "DeepSeek"}
+PROVIDERS = {"openai": "OpenAI", "gemini": "Google Gemini", "deepseek": "DeepSeek", "anthropic": "Anthropic Claude"}
 ASSIST_LABELS = {"auto": "Automatic (DeepSeek, then OpenAI)", "off": "Off", "deepseek": "DeepSeek",
-                 "openai": "OpenAI", "gemini": "Google Gemini"}
+                 "openai": "OpenAI", "gemini": "Google Gemini", "anthropic": "Anthropic Claude"}
 
 
 def _dpi_aware():
@@ -902,8 +902,8 @@ class SettingsWindow:
         f = page("Voices")
         self.row(f, 0, "Speech", self.check(f, "tts", "The booth speaks (off: text only)", cfg, on="on", off="off"))
         self.voice_boxes = {}
-        from . import eleven
-        self.all_voices = VOICES + eleven.voices(cfg)
+        from . import chatterbox, eleven
+        self.all_voices = VOICES + eleven.voices(cfg) + chatterbox.voices(cfg)
         labels_of = {v: n for n, v in self.all_voices}
         r = 1
         for who, label in (("lead", "Lead commentator"), ("analyst", "Analyst"), ("pit", "Pit-lane reporter")):
@@ -912,7 +912,9 @@ class SettingsWindow:
             cb = ttk.Combobox(f, state="readonly", width=44, values=[n for n, _ in self.all_voices], height=18)
             cur = cfg.get(f"{who}_voice")
             cb.set(labels_of.get(cur) or VOICE_LABEL.get(cur) or
-                   ("ElevenLabs voice (add your key to list it)" if str(cur).startswith("eleven:") else VOICES[0][0]))
+                   ("ElevenLabs voice (add your key to list it)" if str(cur).startswith("eleven:") else
+                    "Chatterbox voice (set your server to list it)" if str(cur).startswith("chatterbox:") else
+                    VOICES[0][0]))
             self.voice_boxes[who] = cb
             self.row(f, r + 1, "   voice", cb)
             r += 2
@@ -944,6 +946,15 @@ class SettingsWindow:
                             "each line and carry real feeling. ElevenLabs voices carry the most: each line's mood "
                             "goes in as a cue ([excited], [sighs], [laughs]...). With a key, the voices on your "
                             "ElevenLabs account appear in the lists above (reopen Settings after adding it).")
+        self.row(f, r + 8, "Chatterbox server", self.entry(f, "chatterbox_url", cfg, width=34))
+        self.row(f, r + 9, "   second server", self.entry(f, "chatterbox_url2", cfg, width=34))
+        self.note(f, r + 10, "Chatterbox: an expressive voice that runs on your own PC, free, made by your graphics "
+                             "card (or processor). Start a Chatterbox server, then type its address here, like "
+                             "localhost:8004 (the address the server prints when it starts). Its voices appear in "
+                             "the lists above (reopen Settings). Each line's mood and the size of the moment set "
+                             "how much emotion goes in. A second server is optional: the big calls go to the main "
+                             "one, the chatter in quiet spells to the second, and either takes over when the other "
+                             "is busy or off. A line that isn't ready in time is spoken by Kokoro.")
 
         # ---------------------------------------------------------------- AI
         f = page("AI")
@@ -1342,7 +1353,7 @@ class SettingsWindow:
         by_label = {n: v for n, v in getattr(self, "all_voices", VOICES)}
         for who, cb in self.voice_boxes.items():
             cur = self.app.cast.cfg.get(f"{who}_voice")
-            out[f"{who}_voice"] = by_label.get(cb.get(), cur if str(cur).startswith("eleven:") else
+            out[f"{who}_voice"] = by_label.get(cb.get(), cur if str(cur).startswith(("eleven:", "chatterbox:")) else
                                                 DEFAULTS[f"{who}_voice"])
         for p, cb in self.model_boxes.items():
             val = cb.get()

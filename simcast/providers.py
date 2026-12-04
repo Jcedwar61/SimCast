@@ -1,5 +1,6 @@
 """SimCast's AI providers: OpenAI, Google Gemini and DeepSeek through one client (their APIs all speak the OpenAI
-chat format), with fallback to another provider that has a key, and the best model picked automatically.
+chat format), and Anthropic's Claude through Anthropic's own SDK (claude.py), with fallback to another provider
+that has a key, and the best model picked automatically.
 
 The provider code comes from SimCoach (same author, same PolyForm Noncommercial licence); SimCast doesn't need SimCoach installed.
 Automatic models: when a key is added, SimCast asks the provider which models the key can use (in the
@@ -30,6 +31,9 @@ GEMINI_MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-pr
 DEEPSEEK_MODELS = ["deepseek-chat", "deepseek-flash", "deepseek-v4-pro", "deepseek-reasoner"]
 
 
+CLAUDE_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+
+
 RETIRED_OPENAI_MODELS = ("gpt-4o", "gpt-4.1", "gpt-4-", "gpt-3.5")
 
 
@@ -46,6 +50,10 @@ AI_PROVIDERS = OrderedDict((
     ("deepseek", {"name": "DeepSeek", "label": "DeepSeek", "base_url": "https://api.deepseek.com",
                   "env": "DEEPSEEK_API_KEY", "models": DEEPSEEK_MODELS,
                   "key_url": "https://platform.deepseek.com/api_keys", "tokens": "max_tokens", "extra": {}}),
+    # Anthropic's API isn't the OpenAI chat format: claude.py sends these requests with Anthropic's own SDK.
+    ("anthropic", {"name": "Claude", "label": "Anthropic Claude", "base_url": None, "env": "ANTHROPIC_API_KEY",
+                   "models": CLAUDE_MODELS, "key_url": "https://platform.claude.com/settings/keys",
+                   "tokens": "max_tokens", "extra": {}}),
 ))
 
 
@@ -121,6 +129,9 @@ def openai_chat(key, model, messages, max_tokens=300, timeout=20.0, provider="op
     """Chat completion text from any provider in AI_PROVIDERS. max_completion_tokens counts a reasoning model's
     thinking too, so a small budget can come back empty or cut off: that is retried once with a bigger budget,
     then raised as OpenAIReplyError (never returned as '' or as half a sentence to be spoken)."""
+    if provider == "anthropic":
+        from . import claude
+        return claude.chat(key, model, messages, max_tokens=max_tokens, timeout=timeout)
     import openai
     spec = AI_PROVIDERS.get(provider) or AI_PROVIDERS["openai"]
     name = spec["name"]
@@ -176,6 +187,9 @@ def openai_chat(key, model, messages, max_tokens=300, timeout=20.0, provider="op
 
 def _ai_transient(e):
     """A failure worth retrying on another provider: network, timeout, rate limit or a server-side error."""
+    from . import claude
+    if claude.transient(e):
+        return True
     try:
         import openai
     except Exception:
@@ -212,44 +226,17 @@ def ai_chat_stream(cfg, messages, on_text, max_tokens=300, timeout=20.0):
     """Like ai_chat, but the reply is streamed: on_text(piece) is called as it arrives, and the whole reply is
     returned at the end. If streaming fails before anything has arrived, the ordinary request (with its fallback
     to other providers) is used instead."""
-    import openai
     p = ai_provider(cfg)
-    spec = AI_PROVIDERS[p]
-    model = ai_model(cfg, p)
     got = []
+
+    def emit(piece):
+        got.append(piece)
+        on_text(piece)
     try:
-        client = openai_client(ai_key(cfg, p), spec["base_url"]).with_options(timeout=timeout)
-        extra = {k: v for k, v in spec["extra"].items() if (p, model, k) not in _NO_PARAM}
-        kw = {"model": model, "messages": messages, "stream": True, spec["tokens"]: max(max_tokens, 600)}
-        if extra:
-            kw["extra_body"] = extra
-        try:
-            stream = client.chat.completions.create(**kw)
-        except openai.BadRequestError as e:
-            if spec["tokens"] == "max_completion_tokens" and _mct_unsupported(e):
-                kw["max_tokens"] = kw.pop("max_completion_tokens")
-            bad = next((k for k in extra if re.search(rf"\b{re.escape(k)}\b", str(e))), None)
-            if bad:
-                _NO_PARAM.add((p, model, bad))
-                extra.pop(bad)
-                kw["extra_body"] = extra
-            stream = client.chat.completions.create(**kw)
-        for chunk in stream:
-            if not chunk.choices:
-                continue
-            piece = getattr(chunk.choices[0].delta, "content", None)
-            if piece:
-                got.append(piece)
-                on_text(piece)
-        text = "".join(got).strip()
-        if text:
-            try:
-                from .usage import METER, estimate_tokens
-                METER.chat(p, sum(estimate_tokens(m.get("content")) for m in messages), estimate_tokens(text))
-            except Exception:
-                pass
-            return text
-        raise OpenAIReplyError(f"{spec['name']} sent an empty answer.")
+        if p == "anthropic":
+            from . import claude
+            return claude.stream(ai_key(cfg, p), ai_model(cfg, p), messages, emit, max(max_tokens, 600), timeout)
+        return _openai_stream(cfg, p, messages, emit, max_tokens, timeout)
     except Exception:
         if got:
             raise                                    # half a reply already went out: don't ask again
@@ -258,8 +245,47 @@ def ai_chat_stream(cfg, messages, on_text, max_tokens=300, timeout=20.0):
         return text
 
 
-CONVO_CHOICES = ("auto", "same", "openai", "gemini", "deepseek")
-CONVO_ORDER = ("deepseek", "gemini", "openai")       # Automatic: the first of these with a key, after the main one
+def _openai_stream(cfg, p, messages, emit, max_tokens, timeout):
+    import openai
+    spec = AI_PROVIDERS[p]
+    model = ai_model(cfg, p)
+    got = []
+    client = openai_client(ai_key(cfg, p), spec["base_url"]).with_options(timeout=timeout)
+    extra = {k: v for k, v in spec["extra"].items() if (p, model, k) not in _NO_PARAM}
+    kw = {"model": model, "messages": messages, "stream": True, spec["tokens"]: max(max_tokens, 600)}
+    if extra:
+        kw["extra_body"] = extra
+    try:
+        stream = client.chat.completions.create(**kw)
+    except openai.BadRequestError as e:
+        if spec["tokens"] == "max_completion_tokens" and _mct_unsupported(e):
+            kw["max_tokens"] = kw.pop("max_completion_tokens")
+        bad = next((k for k in extra if re.search(rf"\b{re.escape(k)}\b", str(e))), None)
+        if bad:
+            _NO_PARAM.add((p, model, bad))
+            extra.pop(bad)
+            kw["extra_body"] = extra
+        stream = client.chat.completions.create(**kw)
+    for chunk in stream:
+        if not chunk.choices:
+            continue
+        piece = getattr(chunk.choices[0].delta, "content", None)
+        if piece:
+            got.append(piece)
+            emit(piece)
+    text = "".join(got).strip()
+    if text:
+        try:
+            from .usage import METER, estimate_tokens
+            METER.chat(p, sum(estimate_tokens(m.get("content")) for m in messages), estimate_tokens(text))
+        except Exception:
+            pass
+        return text
+    raise OpenAIReplyError(f"{spec['name']} sent an empty answer.")
+
+
+CONVO_CHOICES = ("auto", "same", "openai", "gemini", "deepseek", "anthropic")
+CONVO_ORDER = ("deepseek", "gemini", "openai", "anthropic")       # Automatic: the first of these with a key, after the main one
 
 
 def convo_provider(cfg):
@@ -297,6 +323,13 @@ def openai_problem(e, provider="openai"):
     msg = str(e).lower()
     if isinstance(e, ValueError) and "api key" in msg:
         return f"There's no {name} API key. Check it in SimCast's Settings."
+    from . import claude
+    said = claude.problem(e)
+    if said:
+        return said
+    if isinstance(e, ImportError):
+        pkg = getattr(e, "name", None) or ("anthropic" if provider == "anthropic" else "openai")
+        return f"The {pkg} package isn't installed. Run the setup again."
     try:
         import openai
     except Exception:
@@ -347,6 +380,8 @@ PREFERRED = {
     "openai": OPENAI_MODELS,
     "gemini": ["gemini-3.5-flash", "gemini-3.1-pro-preview", "gemini-3.5-flash-lite", "gemini-flash-latest"],
     "deepseek": ["deepseek-chat", "deepseek-flash", "deepseek-v4-pro", "deepseek-reasoner"],
+    # Opus 5.5 at low effort for everything; Sonnet and Haiku are quicker and cheaper, picked by hand in Settings.
+    "anthropic": CLAUDE_MODELS,
 }
 TTS_FALLBACK = "gpt-4o-mini-tts"
 _NOT_CHAT = ("tts", "audio", "realtime", "transcribe", "whisper", "image", "dall-e", "embedding", "moderation",
@@ -368,7 +403,7 @@ def _usable_chat(provider, ids_created):
     than this list) other chat models of the same family, newest first."""
     ids = {i for i, _ in ids_created}
     pref = [m for m in PREFERRED.get(provider, []) if m in ids]
-    fam = {"openai": "gpt-", "gemini": "gemini-", "deepseek": "deepseek-"}.get(provider, "")
+    fam = {"openai": "gpt-", "gemini": "gemini-", "deepseek": "deepseek-", "anthropic": "claude-"}.get(provider, "")
     others = sorted(((c or 0, i) for i, c in ids_created
                      if i.startswith(fam) and i not in pref and not any(x in i for x in _NOT_CHAT)
                      and not any(i.startswith(r) for r in RETIRED_OPENAI_MODELS)
@@ -383,10 +418,14 @@ def detect_models(cfg, provider=None, timeout=10.0, log=None):
     if not key:
         return None
     try:
-        spec = AI_PROVIDERS[p]
-        client = openai_client(key, spec["base_url"]).with_options(timeout=timeout)
-        items = list(client.models.list())
-        ids_created = [((getattr(m, "id", "") or "").split("/")[-1], getattr(m, "created", 0)) for m in items]
+        if p == "anthropic":
+            from . import claude
+            ids_created = claude.list_models(key, timeout)
+        else:
+            spec = AI_PROVIDERS[p]
+            client = openai_client(key, spec["base_url"]).with_options(timeout=timeout)
+            items = list(client.models.list())
+            ids_created = [((getattr(m, "id", "") or "").split("/")[-1], getattr(m, "created", 0)) for m in items]
         tts = [i for _, i in sorted(((c or 0, i) for i, c in ids_created if "tts" in i), reverse=True)]
         found = {"chat": _usable_chat(p, ids_created), "tts": tts, "t": time.time()}
         with _DETECT_LOCK:
@@ -445,8 +484,10 @@ def rank_for(models, purpose):
     def penalty(m):
         m = m.lower()
         p = 0
-        if any(x in m for x in ("lite", "nano", "mini")):
+        if any(x in m for x in ("lite", "nano", "mini", "haiku")):
             p += 2
+        if "sonnet" in m:
+            p += 1
         if "flash" in m:
             p += 1
         if "reasoner" in m or re.match(r"o\d", m):
@@ -488,7 +529,7 @@ def import_simcoach_keys():
             d = json.load(fh)
     except Exception:
         return {}
-    out = {k: d[k] for k in ("openai_api_key", "gemini_api_key", "deepseek_api_key") if (d.get(k) or "").strip()}
+    out = {k: d[k] for k in ("openai_api_key", "gemini_api_key", "deepseek_api_key", "anthropic_api_key") if (d.get(k) or "").strip()}
     if d.get("ai_provider") in AI_PROVIDERS:
         out["ai_provider"] = d["ai_provider"]
     return out
