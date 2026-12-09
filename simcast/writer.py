@@ -235,10 +235,6 @@ class Writer(BanterMixin):
                 f"We're going back to {when}, with the grid as it was that day.",
                 f"This is {when} all over again: the real grid, the real cars.",
             ]), 1))
-        seat, me = h.player_seat(), self.tr.player()
-        if seat and me and seat.grid and not h.watch:
-            out.append(Line(ANALYST, f"And {self.n(me.id, now)} is in {seat.driver}'s seat today, "
-                                     f"{place(seat.grid)} on the real grid.", 1))
         return out
 
     def _history_wrap(self, now):

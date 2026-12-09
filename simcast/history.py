@@ -20,7 +20,7 @@ import unicodedata
 from datetime import date, datetime, timezone
 from typing import Optional
 
-SCHEMA = 1
+SCHEMA = 2
 MAX_AGE_S = 12 * 3600
 FILE_NAME = "race_context.json"
 SPOILERS = ("after", "always", "never")
@@ -76,7 +76,6 @@ class RealCar:
         self.number = _str(d.get("number"))
         self.car = _str(d.get("car"))
         self.cls = _str(d.get("class"))
-        self.stand_in_for = _str(d.get("stand_in_for"))
         self.grid = _int(d.get("real_grid"))
         self.pos = _int(d.get("real_pos"))
         self.status = _str(d.get("real_status"))
@@ -106,7 +105,6 @@ class RaceContext:
         self.track = _str(ac.get("track")) or ""
         self.layout = _str(ac.get("layout")) or ""
         self.race_laps = _int(ac.get("race_laps"))
-        self.watch = bool(ac.get("watch"))
         self.name = _str(ev.get("name")) or ""
         self.series = _str(ev.get("series"))
         self.year = _int(ev.get("year"))
@@ -120,9 +118,6 @@ class RaceContext:
         self.multiclass = bool(ev.get("multiclass"))
         rc = d.get("real_conditions") or None
         self.conditions = _str(rc.get("summary")) if isinstance(rc, dict) else None
-        pl = _dict(d.get("player"))
-        self.player_index = _int(pl.get("car_index"))
-        self.seat_driver = _str(pl.get("seat_driver"))
         self.grid = [RealCar(c) for c in _list(d.get("grid")) if isinstance(c, dict) and _str(c.get("driver"))]
         self.not_racing = [RealCar(c, racing=False) for c in _list(d.get("not_racing"))
                            if isinstance(c, dict) and _str(c.get("driver"))]
@@ -196,17 +191,14 @@ class RaceContext:
 
     # ------------------------------------------------------------------ cars
     def entry(self, car) -> Optional[RealCar]:
-        """The real car behind a race.Car: by AC index (the player's seat by index alone), else by name."""
+        """The real car behind a race.Car: by AC index, else by name."""
         if car is None:
             return None
         cid = car.id if isinstance(car.id, int) else _int(car.id)
         rc = self._by_index.get(cid) if cid is not None else None
-        if rc is not None and (fold(rc.driver) == fold(car.name) or (car.player and cid == self.player_index)):
+        if rc is not None and fold(rc.driver) == fold(car.name):
             return rc
         return self._by_name.get(fold(car.name))
-
-    def player_seat(self) -> Optional[RealCar]:
-        return self._by_index.get(self.player_index) if self.player_index is not None else None
 
     def by_real_pos(self, include_absent=True) -> list:
         cars = self.grid + (self.not_racing if include_absent else [])

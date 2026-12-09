@@ -295,8 +295,6 @@ def _real_note(real, spoil):
     txt = f"real race: started P{real.grid}" if real.grid else "real race: grid unknown"
     if spoil:
         txt += f", {real.result_words()}"
-    if real.stand_in_for:
-        txt += f"; a stand-in car for the real {real.stand_in_for}"
     return txt
 
 
@@ -305,11 +303,6 @@ def history_brief(h, spoil):
     out = [f"REAL RACE (this race recreates a real one; history, to be said in the past tense): {h.event_line()}."]
     if h.conditions:
         out.append(f"Real race day: {h.conditions}.")
-    seat = h.player_seat()
-    if seat and not h.watch:
-        res = f", {seat.result_words()} that day" if spoil else ""
-        out.append(f"The viewer's driver is in {seat.driver}'s real seat ({seat.team or 'their team'}), "
-                   f"from P{seat.grid or '?'} on the real grid{res}.")
     pole = h.pole()
     if pole:
         out.append(f"Real pole: {pole.driver}{f' ({pole.team})' if pole.team else ''}.")
