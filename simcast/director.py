@@ -24,6 +24,7 @@ FOCUS_BOOST = {"field": 0, "balanced": 10, "me": 22}
 CUT_IN = 85                  # events this big may interrupt ...
 CUT_MARGIN = 20              # ... something at least this much smaller
 REACT_MIN = 60               # the AI analyst reacts to events at least this big
+NO_DATA_S = 4.0            # this long without a frame from the sim: it's paused or closed, and the booth waits
 FOLLOWUP_TTL = 12.0
 FILLER_TTL = 45.0
 AI_WAIT = 6.0                # a quiet spell waits this long for the AI booth's conversation before a stock line
@@ -38,6 +39,7 @@ class Director:
         self.convo_booth = convo_booth                       # a second one for the conversations (its own provider)
         self.log = log
         self.writer = Writer(tracker, cfg_fn(), seed=seed)
+        tracker.on_new_session = self.new_session
         self.pending: list = []
         self._keys: dict = {}
         self.followups: deque = deque()                      # (lines, made, priority)
@@ -49,8 +51,8 @@ class Director:
         self.wrapped = False
         self._wrap_asked = None
         self.winner_t = None
-        self.last_said_t = -1e9
         self.on_air = True
+        self.data_t = None                               # when the sim last sent something
         self.convo_left, self.convo_t, self.convo_n = 0, -1e9, 0   # an AI conversation still running
         self._filler_asked = -1e9
         self.load = DriverLoad()                             # driver mode: is the driver busy right now?
@@ -119,9 +121,10 @@ class Director:
         if kind and (len(names) >= 2 or kind == "retired"):
             self.memory.note(kind, names, self.tr.track)
 
-    def _end_of_race(self, now):
+    def _end_of_race(self, now, settled=False):
         """The flag has fallen and the dust settled: the race goes into the booth's memory, once."""
-        if self._remembered or self.winner_t is None or now - self.winner_t < 20:
+        if self._remembered or self.winner_t is None or \
+                ((now - self.winner_t < 20 or self._still_racing(now)) and not settled):
             return
         self._remembered = True
         if self._remembering():
@@ -179,8 +182,18 @@ class Director:
             return
         assist.background("Race report", lambda: assist.write_report(cfg, path, facts, log=self.log), log=self.log)
 
+    def new_session(self, now):
+        """The tracker is about to start afresh (qualifying to the race, a restart, the next race): the show does too,
+        or the calls made once a race (the intro, the start, the winner) would never be made again. A finished race
+        is remembered and written up first, when the sign-off hadn't got there yet."""
+        if self.on_air and self.tr.finished:
+            self._end_of_race(now, settled=True)
+            self.finish_recap(demo=not self.recording)
+        self.reset()
+
     def set_tracker(self, tr):
         self.tr = tr
+        tr.on_new_session = self.new_session
         self.writer.tr = tr
         self.reset()
 
@@ -191,6 +204,8 @@ class Director:
         except Exception:
             pass
         self.pending.clear()
+        self.transcript.clear()
+        self.recent_events.clear()
         self._keys.clear()
         self.followups.clear()
         self.ai_filler = None
@@ -223,7 +238,11 @@ class Director:
                         (not self.tr.finished or e.kind in self.AFTER_FLAG)]
         if not self.pending:
             return None
-        return max(self.pending, key=lambda e: self._score(e, now))
+        best = max(self.pending, key=lambda e: self._score(e, now))
+        if best.kind in ("podium", "player_finish"):         # second home is called before third
+            home = [e for e in self.pending if e.kind in ("podium", "player_finish") and (e.data or {}).get("pos")]
+            best = min(home, key=lambda e: e.data["pos"], default=best)
+        return best
 
     # -------------------------------------------------------------- driver mode
     def driver_input(self, frame, now):
@@ -250,10 +269,10 @@ class Director:
         if self.held_since is not None:
             held = min(CATCH_UP_MAX, now - self.held_since)
             for e in self.pending:
-                e.t += held
-            self.followups = type(self.followups)((ln, made + held, p) for ln, made, p in self.followups)
+                e.t = min(now, e.t + held)               # (what happened during the hold is no newer than now)
+            self.followups = type(self.followups)((ln, min(now, made + held), p) for ln, made, p in self.followups)
             if self.ai_filler:
-                self.ai_filler = (self.ai_filler[0], self.ai_filler[1] + held)
+                self.ai_filler = (self.ai_filler[0], min(now, self.ai_filler[1] + held))
             self.held_since = None
         return False
 
@@ -294,7 +313,6 @@ class Director:
         if self.audio.speaking(now):
             if top is not None and top.priority >= CUT_IN and \
                     self._score(top, now) >= self.audio.current_priority + CUT_MARGIN:
-                self.audio.interrupt(now)
                 self._air_event(top, now, interrupting=True)
             return
         idle = self.audio.idle_for(now)
@@ -309,6 +327,8 @@ class Director:
                 self.followups.popleft()
             elif idle >= 0.4:
                 self.followups.popleft()
+                # The rest of this exchange waits its turn behind the line now going out: it isn't getting stale.
+                self.followups = deque((ln, now if m == made and p == prio else m, p) for ln, m, p in self.followups)
                 self._air(lines, prio, now)
                 if self._wrap_asked is not None:
                     self.wrapped = True
@@ -321,6 +341,8 @@ class Director:
             if self.wrapped and self.audio.idle_for(now) > 2.0:     # the sign-off has been said, not just queued
                 self.finish_recap(demo=not self.recording)
             return
+        if self._no_data(now):
+            return                                           # paused or closed: nothing to talk over
         if idle >= quiet_s * 0.6:
             self._prefetch_filler(now)
         mid_story = self.writer.active and idle < 6.0    # between the beats of a running conversation
@@ -338,7 +360,8 @@ class Director:
             if not mid_story and talk is not None and talk.busy and \
                     now - self._filler_asked < AI_WAIT:
                 return                                           # the AI's conversation is on its way
-            lines = self.writer.filler(now, cfg.get("focus", "balanced"))
+            say = self.writer.filler if idle >= quiet_s else self.writer.next_beat
+            lines = say(now, cfg.get("focus", "balanced"))
             if lines:
                 self._air(lines, 20, now)
             elif not mid_story:
@@ -350,7 +373,6 @@ class Director:
         lines = self.writer.floor(lines)
         if not lines:
             return
-        self.last_said_t = now
         self.audio.say(lines, priority, now)
         self.writer.book(lines)                 # the floor is booked as it queues, not as it plays
 
@@ -404,6 +426,8 @@ class Director:
         lines = self._merge(e, now) or self.writer.event(e, now, interrupting=interrupting)
         if not lines:
             return
+        if interrupting:                                        # only now: there's something to cut in with
+            self.audio.interrupt(now)
         self.followups.clear()
         try:
             self.writer.feel(e, lines)                          # how it's said: the feeling of the moment
@@ -512,8 +536,19 @@ class Director:
         if self._ask(task, 20, now, filler=True, answer=opener, max_tokens=520):
             self._filler_asked = now
 
+    def _no_data(self, now):
+        return self.data_t is not None and now - self.data_t > NO_DATA_S
+
+    def _still_racing(self, now):
+        """Are the podium places or the viewer still on their way to the flag? (Not waited for longer than a lap.)"""
+        if self.winner_t is None or now - self.winner_t > 90 or self._no_data(now) or getattr(self.tr, "solo", False):
+            return False
+        cars = [self.tr.at(p) for p in (1, 2, 3)] + [self.tr.player()]
+        return any(c is not None and not (c.finished or c.gone or c.stopped or c.in_pit or c.status in ("dnf", "dsq"))
+                   for c in cars)
+
     def _wrap(self, now, idle):
-        if self.wrapped or self.winner_t is None or now - self.winner_t < 25 or idle < 3:
+        if self.wrapped or self.winner_t is None or now - self.winner_t < 25 or idle < 3 or self._still_racing(now):
             return
         if self._wrap_asked is None and self.booth is not None and \
                 self._ask(ai_mod.wrap_task(self.writer.lead_name, self.writer.analyst_name,

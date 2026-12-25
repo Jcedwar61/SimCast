@@ -39,6 +39,7 @@ class SoloTracker(RaceTracker):
         self.frame = None
         self._pos_seen = None
         self._pos_cand = (None, 0.0)
+        self._pit_t = -1e9
         self._ahead = self._behind = None
         self._gap_hist = []
         self._off_since = None
@@ -55,11 +56,16 @@ class SoloTracker(RaceTracker):
         f.sim_events = None
         prev_frame, self.frame = self.frame, f
         ev = super().update(f, now)
+        self.frame = f                                # (a new session cleared it)
         out = []
         for e in ev:
             if e.kind == "fastest_lap":               # with one car, the 'fastest lap' is a personal best
                 if e.data.get("prev") is not None:
                     out.append(Event("personal_best", e.t, 55, e.cars, {"time": e.data["time"]}, ttl=20, key=e.key))
+                continue
+            if e.kind == "quali_lap" and not (f.position == 1 and (f.cars or 0) > 1):
+                # ours is the only time we see: that doesn't make it the best one
+                out.append(Event("personal_best", e.t, 60, e.cars, {"time": e.data["time"]}, ttl=20, key=e.key))
                 continue
             if e.kind == "winner":                     # the car we follow finishing isn't 'the winner'
                 out.append(Event("player_finish", e.t, 92, e.cars, {"pos": f.position or 0, "grid": self._start_pos},
@@ -90,7 +96,12 @@ class SoloTracker(RaceTracker):
                 self._ahead_then = (self._ahead, self._behind)
         self._ahead = (f.car_ahead or {}).get("name") or self._ahead
         self._behind = (f.car_behind or {}).get("name") or self._behind
-        if pos == self._pos_seen or now - self._pos_cand[1] < 1.0 or f.in_pit:
+        if f.in_pit:
+            self._pit_t = now
+        if now - self._pit_t < 25.0:                         # places lost and won back in a stop aren't passes
+            self._pos_seen = pos
+            return []
+        if pos == self._pos_seen or now - self._pos_cand[1] < 1.0:
             return []
         was, self._pos_seen = self._pos_seen, pos
         ahead_then, behind_then = getattr(self, "_ahead_then", (None, None))
@@ -187,7 +198,6 @@ class RallyTracker(RaceTracker):
         self.key = None
         self.frame = None
         self._run_reset()
-        self.top_speed = 0.0
 
     def _run_reset(self):
         self.running = False
@@ -200,6 +210,7 @@ class RallyTracker(RaceTracker):
         self._damage = None
         self.run_top = 0.0
         self.runs_seen = None
+        self._prev = None                                # (stage time, how far) in the last frame of this run
 
     def update(self, f, now):
         if not f:
@@ -208,6 +219,8 @@ class RallyTracker(RaceTracker):
         key = f"{f.game}|{f.track}|{f.car}"
         self.frame = f
         if key != self.key:
+            if self.key is not None and self.on_new_session is not None:
+                self.on_new_session(now)
             self.reset()
             self.key, self.track, self.game, self.session = key, f.track, f.game, "rally"
             self.track_len = f.track_len or self.track_len
@@ -223,7 +236,11 @@ class RallyTracker(RaceTracker):
             self.runs_seen = f.laps_done
         c = self.cars["me"]
         c.speed, c.pct, c.laps = f.speed, f.pct, f.laps_done
-        if f.restart and self.running:
+        # AC Rally doesn't say so: its clock goes back with no run finished. (Near the end that's a finish it hasn't
+        # counted yet.)
+        again = self._prev is not None and f.laps_done == self.runs_seen and f.cur_time < self._prev[0] - 1.0 and \
+            self._prev[1] < 0.95
+        if (f.restart or again) and self.running:
             self._run_reset()
             self.runs_seen = f.laps_done
             ev.append(Event("stage_restart", now, 40, ("me",), {}, ttl=10, key=f"rs{int(now)}"))
@@ -241,6 +258,7 @@ class RallyTracker(RaceTracker):
                 best = (self.store.get(key) or {}).get("best")
                 ev.append(Event("stage_start", now, 95, ("me",), {"best": best}, ttl=6, key=f"ss{int(now)}"))
             return ev
+        self._prev = (f.cur_time, f.pct)
         i = int(f.pct * PROFILE_STEPS)
         if 0 <= i <= PROFILE_STEPS and self.profile[i] is None:
             self.profile[i] = f.cur_time

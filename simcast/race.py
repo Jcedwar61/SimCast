@@ -27,6 +27,8 @@ MOMENT_LOSS = 3.0            # seconds lost over a few loops compared to the lap
 LAPS_KEPT = 200              # lap times kept per car (only the last few are ever read)
 MISSING_HOLD = 8.0           # a car gone from the field this long during a race has retired (or left)
 CAUTION_FLAGS = {"fcy", "sc", "vsc"}
+RESTART_HOLD = 1.0           # a field back on no laps for this long: the race was restarted
+PAUSE_GAP = 1.0              # no frames for longer than this: a pause, unless the cars moved on meanwhile
 
 
 @dataclass
@@ -53,7 +55,8 @@ def call_name(name: str) -> str:
     """How a commentator says a driver's name: the surname ('Max Verstappen' -> 'Verstappen'). Names that are
     already short or are just a number ('Car 7') stay whole; iRacing's trailing digits ('Sam Driver2') go."""
     n = re.sub(r"\s+", " ", (name or "").replace("_", " ")).strip()
-    n = re.sub(r"(?<=[A-Za-z])\d+$", "", n)
+    if not n.lower().startswith("the "):                     # 'the Ferrari 296 GT3' is a car: its number stays
+        n = re.sub(r"(?<=[A-Za-z])\d+$", "", n)
     parts = n.split(" ")
     if len(parts) < 2 or parts[-1].isdigit() or parts[0].lower() in ("car", "ai", "driver", "#", "the", "our"):
         return n or name
@@ -70,10 +73,12 @@ class Car:
         self.call = call_name(e["name"])
         self.car, self.cls = e.get("car") or "", e.get("cls") or ""
         self.player = bool(e.get("player"))
-        self.position = e.get("position") or 0
+        self.position = self.sim_pos = e.get("position") or 0
         self.grid = None
+        self.stop_pos = None                             # where it was when it stopped on track
         self.laps = e.get("laps") or 0
         self.pct = e.get("pct") or 0.0
+        self.peak_laps = self.laps                       # the most it has done (back to 0 means a restart)
         self.dist: Optional[float] = None
         self._dist_t = now
         self._mismatch_since = None
@@ -83,6 +88,12 @@ class Car:
         self.status = e.get("status")
         self.last = None
         self.best = None
+        self.pb = None                                   # its best lap by our own reckoning, before the one just done
+        self.lap_due = None                              # a lap just finished whose time the sim hasn't given yet
+        self.sim_best = None
+        self.fast_due = None                             # a quick lap the sim's best doesn't confirm (yet)
+        self.sim_last = None                             # the last lap time as the sim gives it
+        self.final_pos = None                            # where it finished
         self.laps_timed: list[float] = []
         self.lap_start = None
         self.pit_lap = False                             # this lap went through the pit lane
@@ -115,15 +126,6 @@ class Car:
         return f"<Car {self.call} P{self.position}>"
 
 
-def ordinal(n):
-    n = int(n)
-    if 10 <= n % 100 <= 20:
-        suf = "th"
-    else:
-        suf = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
-    return f"{n}{suf}"
-
-
 class RaceTracker:
     """Feed it frames with update(frame, now); it returns the new Events. Read the state through cars,
     order (ids, leader first), standings(), battles and the session attributes."""
@@ -133,6 +135,7 @@ class RaceTracker:
         # The real race behind this one (Historic Roster), see history.py: called as
         # loader(game, track, log, folder=..., layout=...) -> RaceContext or None.
         self.history_loader = history_loader or RaceContext.load
+        self.on_new_session = None                       # called with now just before update() starts a new session
         self.reset()
 
     # ------------------------------------------------------------------ state
@@ -142,7 +145,7 @@ class RaceTracker:
         self.cars: dict = {}
         self.cond: dict = {}                             # weather, temperatures, the viewer's fuel and tyres
         self.order: list = []
-        self._cand, self._cand_since = None, 0.0
+        self._swapped = {}                              # (ahead, behind) in our order, since when it's the other way
         self.track_len = 4000.0
         self.race_laps = 0
         self.time_left = None
@@ -160,9 +163,16 @@ class RaceTracker:
         self._stretch_told = -99
         self.leader_laps = 0
         self._time_marks = set()
+        self._last_lap_at = None                         # a timed race: the leader's laps when the clock ran out
+        self._laps_at_win = {}
         self._intro_done = False
         self._last_update = -1e9
         self._sim_keys = {}
+        self._neutral_t = -2e9                           # when the race was last under a safety car or full yellow
+        self._held = False                               # a formation lap: the cars move, but it isn't the race
+        self._sim_formation = False                      # the sim's own events say so (F1)
+        self._sim_waiting: list = []                     # the sim's own events from the frames between two updates
+        self._zero_since = None                          # the field has looked like a fresh grid since then
         self._first_seen = None
         self._incident = None
         self.lanes = LaneMap()                           # the groove, learned from where the cars drive
@@ -178,8 +188,11 @@ class RaceTracker:
         if not f or not f.field:
             return []
         session = f.session or "practice"
-        if (session != self.session or f.track != self.track or f.restart) and self.session is not None:
+        if self.session is not None and (session != self.session or f.track != self.track or f.restart or
+                                         self._restarted(f, session, now)):
             self.log(f"New session: {session} at {f.track}")
+            if self.on_new_session is not None:
+                self.on_new_session(now)
             self.reset(session, f.track)
         self.session, self.track, self.game = session, f.track, f.game
         if not self._history_checked:
@@ -191,10 +204,15 @@ class RaceTracker:
             except Exception as e:                       # a bad file must never stop the commentary
                 self.log(f"Historic Roster race context: {e}")
                 self.history = None
+        if f.sim_events:                                 # each is reported once: keep them for the next update
+            self._sim_waiting = (self._sim_waiting + list(f.sim_events))[-60:]
         if now - self._last_update < UPDATE_EVERY:
             return []
         dt = now - self._last_update if self._last_update > 0 else UPDATE_EVERY
         self._last_update = now
+        self._blind = dt > PAUSE_GAP                         # frames missing: a line crossed meanwhile can't be timed
+        if dt > PAUSE_GAP and self._paused(f):
+            self._skip_time(dt - UPDATE_EVERY)
         if self._first_seen is None:
             self._first_seen = now
         self.track_len = f.track_len or self.track_len
@@ -203,12 +221,64 @@ class RaceTracker:
         prev_tl, self.time_left = self.time_left, f.time_left
         ev: list = []
         self._ingest(f.field, now, dt, ev)
-        self._sim_events(f.sim_events or [], now, ev)
+        waiting, self._sim_waiting = self._sim_waiting, []
+        self._sim_events(waiting, now, ev)
         if self.session == "race":
             self._race(f, now, prev_tl, ev)
         else:
             self._timed_session(now, ev)
         return ev
+
+    def _restarted(self, f, session, now):
+        """'Restart race' on the same track, in the sims that don't say so: the whole field is back on no laps, or
+        (on the first lap) standing still again, and stays that way for a moment."""
+        fresh = session == "race" and self.session == "race" and all(not e["laps"] for e in f.field)
+        if fresh:
+            raced = [c for c in self.cars.values() if c.peak_laps and not c.gone]
+            here = {e["id"] for e in f.field}
+            fresh = bool(raced) and sum(c.id in here for c in raced) * 2 >= len(raced)
+            if not raced and self.start_t is not None and now - self.start_t > 8.0 and len(f.field) >= 3 and \
+                    f.flag not in CAUTION_FLAGS:
+                fresh = all(v is not None and v < 5 for v in (
+                    e["speed"] if e["speed"] is not None else getattr(self.cars.get(e["id"]), "speed", None)
+                    for e in f.field))
+        if not fresh:
+            self._zero_since = None
+            return False
+        if self._zero_since is None:
+            self._zero_since = now
+        return now - self._zero_since >= RESTART_HOLD
+
+    def _paused(self, f):
+        """No frames for a while: was the race paused (the cars are where they were), or did it go on unseen?"""
+        ratio = []
+        gap = self._last_update - max((c._dist_t for c in self.cars.values()), default=self._last_update)
+        for e in f.field:
+            c = self.cars.get(e["id"])
+            if c is None or c.dist is None or not c.speed or c.speed < 20 or gap <= 0:
+                continue
+            ran = abs(e["laps"] + e["pct"] - c.dist) * self.track_len
+            ratio.append(ran / (c.speed / 3.6 * gap))
+        return bool(ratio) and statistics.median(ratio) < 0.5
+
+    def _skip_time(self, gap):
+        """The race stood still for gap seconds: everything timed so far moves on by that much, so no lap, stop,
+        fight or timing loop has the pause in it."""
+        for c in self.cars.values():
+            c.cross = {k: t + gap for k, t in c.cross.items()}
+            for k in ("_dist_t", "_mismatch_since", "lap_start", "pit_in_t", "pit_out_t", "pit_out_pending",
+                      "slow_since", "trouble_t", "seen"):
+                t = getattr(c, k)
+                if t is not None:
+                    setattr(c, k, t + gap)
+        for b in self.battles.values():
+            b["since"] += gap
+            b["last_close"] += gap
+        for k in ("start_t", "_start_review_due"):
+            if getattr(self, k) is not None:
+                setattr(self, k, getattr(self, k) + gap)
+        self._swapped = {k: t + gap for k, t in self._swapped.items()}
+        self._neutral_t += gap
 
     # ------------------------------------------------------------------ cars and timing loops
     def _ingest(self, entries, now, dt, ev):
@@ -221,11 +291,20 @@ class RaceTracker:
                 c = self.cars[cid] = Car(cid, e, now)
             elif c.name != e["name"]:
                 c.name, c.call = e["name"], call_name(e["name"])     # a driver swap: same car, new driver
-            c.seen, c.gone = now, False
+            if c.gone:                                       # it's back: what it missed isn't time lost on track
+                c.gone, c.g, c.lap_start, c.lap_due = False, None, None, None
+                c.cross.clear()
+                c.moment_lap = c.laps
+                if self.session == "race" and self.started and not self.finished:
+                    ev.append(Event("recovered", now, 45, (cid,), {"pos": c.position}, ttl=15,
+                                    key=f"rec{cid}.back.{int(now)}"))
+            c.seen = now
             c.player = bool(e.get("player"))
             if c.player:
                 self.player_car = cid
-            c.position = e.get("position") or 0
+            c.sim_pos = e.get("position") or 0
+            # a sim that doesn't say (yet): where the car is in our own order. With one car that would be the lead.
+            c.position = c.sim_pos or (0 if getattr(self, "solo", False) else self.pos_of(cid))
             c.status = e.get("status")
             self._extras(c, e, now, ev)
             self._move(c, e, now, dt)
@@ -253,6 +332,7 @@ class RaceTracker:
     def _move(self, c, e, now, dt):
         raw = (e.get("laps") or 0) + (e.get("pct") or 0.0)
         c.laps, c.pct = e.get("laps") or 0, e.get("pct") or 0.0
+        c.peak_laps = max(c.peak_laps, c.laps)
         prev = c.dist
         if prev is None:
             dist = raw
@@ -398,6 +478,7 @@ class RaceTracker:
         if in_pit and not c.in_pit:
             c.in_pit = True
             c.pit_lap = True
+            c.pit_out_pending = None                          # straight back in: that stop isn't over
             c.pit_in_t, c.pit_in_pos = now, c.position
             c.tyre_in = c.tyre
             if racing and not c.finished:
@@ -408,7 +489,7 @@ class RaceTracker:
         elif not in_pit and c.in_pit:
             c.in_pit = False
             c.pit_out_t = now
-            if racing and c.pit_in_t is not None and not c.finished:
+            if racing and c.pit_in_t is not None and c.pits and not c.finished:
                 c.pit_out_pending = now + 3.0             # let the running order settle before saying where he is
         if c.pit_out_pending and now >= c.pit_out_pending:
             c.pit_out_pending = None
@@ -423,35 +504,76 @@ class RaceTracker:
         laps = e.get("laps") or 0
         prev_laps = getattr(c, "_laps_seen", None)
         c._laps_seen = laps
-        sim_best = e.get("best")
+        c.laps_before = prev_laps
+        sim_best, sim_last = e.get("best"), e.get("last")
+        was_last, c.sim_last, c.sim_best = c.sim_last, sim_last, sim_best
+        if sim_best is not None:
+            c.best = sim_best                                # the sim knows which laps counted
         if prev_laps is None:
             c.lap_start = None
-            c.best = sim_best
+            c.pb = sim_best
             return
-        if laps <= prev_laps:
+        if laps > prev_laps:
+            pit_lap, c.pit_lap = c.pit_lap or c.in_pit, c.in_pit
+            took = (now - c.lap_start) if c.lap_start is not None else None
+            neutral = self.flag in CAUTION_FLAGS or self._neutral_t > (c.lap_start or -1e9)
+            c.lap_start = now
+            if self._blind:
+                took = c.lap_start = None
+            c.fast_due = None
+            c.lap_due = (laps, took, pit_lap, neutral, now + 1.5)
+            if sim_last is None or sim_last != was_last:
+                self._lap_done(c, took if sim_last is None else sim_last, sim_best, now, ev)
+        elif c.lap_due is not None:                          # some sims give the time a moment after the lap
+            took = c.lap_due[1]
+            if sim_last is not None and sim_last != was_last:
+                self._lap_done(c, sim_last, sim_best, now, ev)
+            elif now >= c.lap_due[4]:                        # the same time twice running, or never given
+                same = took is None or (sim_last is not None and abs(sim_last - took) < 0.3)
+                self._lap_done(c, sim_last if same else took, sim_best, now, ev)
+        if c.fast_due is not None:
+            lap_time, n, improved, until = c.fast_due
+            if sim_best is not None and sim_best <= lap_time + 0.002:
+                c.fast_due = None
+                c.last = lap_time
+                c.laps_timed.append(lap_time)
+                del c.laps_timed[:-LAPS_KEPT]
+                self._quick_lap(c, lap_time, n, improved, now, ev)
+            elif now >= until:                               # a cut or a deleted lap: it doesn't count
+                c.fast_due = None
+
+    def _lap_done(self, c, lap_time, sim_best, now, ev):
+        """A lap finished and its time known: into the pace, and maybe a fastest lap."""
+        (laps, _, pit_lap, neutral, _), c.lap_due = c.lap_due, None
+        if lap_time is None or not 15.0 < lap_time < 3600.0:
             return
-        lap_time = e.get("last")
-        if lap_time is None or lap_time == c.last:
-            lap_time = (now - c.lap_start) if c.lap_start is not None else None
-        valid = lap_time is not None and 15.0 < lap_time < 3600.0
-        pit_lap, c.pit_lap = c.pit_lap or c.in_pit, c.in_pit
-        c.lap_start = now
-        if not valid:
-            return
-        c.last = lap_time
         first_racing_lap = self.session == "race" and laps <= 1
-        if not pit_lap and not first_racing_lap:
-            c.laps_timed.append(lap_time)
-            del c.laps_timed[:-LAPS_KEPT]
-        improved = c.best is None or lap_time < c.best - 1e-3
-        if sim_best is not None and (c.best is None or sim_best < c.best):
-            c.best = sim_best
-        if improved:
+        improved = c.pb is None or lap_time < c.pb - 1e-3
+        unsure = lap_time < sim_best - 0.002 if sim_best is not None else self._bests_given()
+        if not unsure:
+            c.last = lap_time
+            if not pit_lap and not first_racing_lap and not neutral:
+                c.laps_timed.append(lap_time)
+                del c.laps_timed[:-LAPS_KEPT]
+        if improved and not unsure:
+            c.pb = lap_time
+        if sim_best is None and not unsure:
             c.best = lap_time if c.best is None else min(c.best, lap_time)
-        if self.session != "race":
+        if self.session != "race" or pit_lap or first_racing_lap or neutral:
             return
-        if pit_lap or first_racing_lap or self.flag in CAUTION_FLAGS:
-            return
+        if unsure:
+            c.fast_due = (lap_time, laps, improved, now + 1.5)
+        else:
+            self._quick_lap(c, lap_time, laps, improved, now, ev)
+
+    def _bests_given(self):
+        """The sim gives everyone's best lap, so a car without one hasn't done a lap that counts."""
+        ran = [c for c in self.cars.values() if c.laps and not c.gone]
+        return sum(c.sim_best is not None for c in ran) * 2 >= len(ran) > 2
+
+    def _quick_lap(self, c, lap_time, laps, improved, now, ev):
+        if improved:
+            c.pb = lap_time if c.pb is None else min(c.pb, lap_time)
         if self.fastest is None or lap_time < self.fastest[0] - 1e-3:
             prev = self.fastest
             self.fastest = (lap_time, c.id, laps)
@@ -465,12 +587,25 @@ class RaceTracker:
 
     # ------------------------------------------------------------------ order, gaps
     def _sort(self):
-        cars = [c for c in self.cars.values() if not c.gone]
         if self.session == "race":
-            if cars and all(c.position > 0 for c in cars):
-                return [c.id for c in sorted(cars, key=lambda c: c.position)]
-            return [c.id for c in sorted(cars, key=lambda c: -(c.dist or 0.0))]
-        return [c.id for c in sorted(cars, key=lambda c: (c.best is None, c.best or 0.0, c.position or 999))]
+            cars = [c for c in self.cars.values() if not c.gone and c.seen >= self._last_update]
+            if cars and all(c.sim_pos > 0 for c in cars):
+                out = [c.id for c in sorted(cars, key=lambda c: c.sim_pos)]
+            else:
+                out = [c.id for c in sorted(cars, key=lambda c: -(c.dist or 0.0))]
+            # The sim moves everyone up when a car leaves. One that has finished keeps its place, and so does one
+            # that's only missing from the data (not called gone yet).
+            away = []
+            for i, cid in enumerate(self.order):
+                c = self.cars.get(cid)
+                if c is not None and c.seen < self._last_update and \
+                        (c.final_pos or not (c.gone or c.status in ("dnf", "dsq"))):
+                    away.append(((c.final_pos or i + 1) - 1, i, cid))
+            for i, _, cid in sorted(away):
+                out.insert(i, cid)
+            return out
+        cars = [c for c in self.cars.values() if not c.gone or c.best is not None]    # a time stands when its car leaves
+        return [c.id for c in sorted(cars, key=lambda c: (c.best is None, c.best or 0.0, c.sim_pos or 999))]
 
     def _gaps(self):
         order = [self.cars[i] for i in self.order if i in self.cars]
@@ -501,9 +636,16 @@ class RaceTracker:
         speeds = [c.speed for c in cars if c.speed is not None and not c.in_pit]
         med = statistics.median(speeds) if speeds else 0.0
         leader = self.cars.get(self.order[0]) if self.order else None
+        most = max((c.laps for c in cars), default=0)
+        # The formation lap, in the sims that say so. (Two laps in, it isn't one whatever the sim says.)
+        forming = getattr(f, "formation", None)
+        was_held, self._held = self._held, (forming is True and most < 2) or (self._sim_formation and most < 1)
         if not self._intro_done:
             self._intro_done = True
-            joined = (leader is not None and leader.laps >= 1) or (med > 40 and max((c.laps for c in cars), default=0) > 0)
+            joined = most > 0 and (not speeds or med > 40)
+            if forming is False and most == 0:                   # racing already, on the first lap
+                joined = med > 40 or (not speeds and any(0.03 < c.pct < 0.9 for c in cars))
+            joined = joined and not self._held
             self.started = self.started or joined               # the sim may have said lights out this frame
             self.order = self._sort()
             self._gaps()
@@ -511,9 +653,13 @@ class RaceTracker:
             if not joined and med < 5:
                 self.on_grid = True
         if not self.started:
-            if med < 5:
+            if was_held and not self._held:
+                self._start(now, ev, standing=med < 30)
+            elif med < 5:
                 if not self.on_grid:
                     self.on_grid = True
+            elif self._held:
+                pass
             elif (self.on_grid and med > 30) or (not self.on_grid and leader and leader.dist and leader.dist >= 1.0):
                 self._start(now, ev, standing=self.on_grid)
             for c in cars:
@@ -559,14 +705,13 @@ class RaceTracker:
 
     def _order(self, now, ev):
         cand = self._sort()
-        if cand != self._cand:
-            self._cand, self._cand_since = cand, now
-            if self.order and len(self.order) == len(cand) and set(self.order) == set(cand):
-                return
         if cand == self.order:
+            self._swapped = {}
             return
-        if self.order and set(self.order) == set(cand) and now - self._cand_since < ORDER_SETTLE:
-            return
+        if self.started and self.order:
+            cand = self._settled(cand, now)
+            if cand == self.order:
+                return
         old, self.order = self.order, cand
         if not old or not self.started or self.session != "race" or self.finished:
             return
@@ -596,6 +741,31 @@ class RaceTracker:
                             {"pos": pos, "lead": lead, "multi": len(vs) > 1, "battle_len": self._battle_len(vs[0], a, now),
                              "gap_before": gap_before, "lane": lane_word(a.lat, vs[0].lat) if vs else None}, ttl=10, key=f"ovt{cid}>{victims[0]}@{int(now)}"))
 
+    def _settled(self, cand, now):
+        """Our order with the changes that have held for a moment. Each pair of cars is timed on its own: in a big
+        field somebody is always swapping, and that mustn't hold up everyone else's."""
+        at = {cid: i for i, cid in enumerate(cand)}
+        out = [cid for cid in self.order if cid in at]
+        known = set(out)
+        swapped = {}
+        for i, a in enumerate(out):
+            for b in out[i + 1:]:
+                if at[b] < at[a]:
+                    swapped[a, b] = self._swapped.get((a, b), now)
+        self._swapped = swapped
+        ready = {k for k, t in swapped.items() if now - t >= ORDER_SETTLE}
+        moved = bool(ready)
+        while moved:
+            moved = False
+            for i in range(len(out) - 1):
+                if (out[i], out[i + 1]) in ready:
+                    out[i], out[i + 1] = out[i + 1], out[i]
+                    moved = True
+        for i, cid in enumerate(cand):                       # new ones, and ones that are back
+            if cid not in known:
+                out.insert(i, cid)
+        return out
+
     def _battle_len(self, ahead, behind, now):
         b = self.battles.get((ahead.id, behind.id))
         return now - b["since"] if b else 0.0
@@ -621,6 +791,8 @@ class RaceTracker:
 
     def _flags(self, f, now, ev):
         fl = f.flag if f.flag in CAUTION_FLAGS else None
+        if fl:
+            self._neutral_t = now
         if fl != self.flag:
             prev, self.flag = self.flag, fl
             if fl and not self._sim_keys.get("sc_dep"):
@@ -640,6 +812,7 @@ class RaceTracker:
                     c.slow_since = now
                 elif not c.stopped and now - c.slow_since >= STOPPED_HOLD:
                     c.stopped = True
+                    c.stop_pos = c.position
                     c.moment_lap = c.laps
                     c.trouble_t = now
                     self._incident = (now, c.dist % 1.0 if c.dist is not None else 0.0)
@@ -651,7 +824,7 @@ class RaceTracker:
                     c.stopped = False
                     c.trouble_t = now
                     prio = 75 if c.player else 55 if c.position <= 10 else 40
-                    ev.append(Event("recovered", now, prio, (c.id,), {"pos": c.position}, ttl=15,
+                    ev.append(Event("recovered", now, prio, (c.id,), {"pos": c.position, "was": c.stop_pos}, ttl=15,
                                     key=f"rec{c.id}.{c.laps}.{int(now)}"))
                 c.slow_since = None
             # Time lost in the last few loops compared with the same loops a lap earlier: a spin or a trip off.
@@ -660,8 +833,8 @@ class RaceTracker:
             i, w = c.g, 6
             now_seg = (c.cross.get(i), c.cross.get(i - w))
             prev_seg = (c.cross.get(i - N_LOOPS), c.cross.get(i - N_LOOPS - w))
-            if None in now_seg or None in prev_seg or c.laps < 1:
-                continue
+            if None in now_seg or None in prev_seg or c.laps < 1 or now_seg[1] <= self._neutral_t:
+                continue                                    # (slow behind the safety car isn't time lost)
             loss = (now_seg[0] - now_seg[1]) - (prev_seg[0] - prev_seg[1])
             if loss >= MOMENT_LOSS:
                 c.moment_lap = c.laps
@@ -681,12 +854,17 @@ class RaceTracker:
                                     {"why": c.status, "pos": c.position}, ttl=30, key=f"ret{c.id}"))
 
     def _battles(self, now, ev):
+        if self.flag in CAUTION_FLAGS:                      # nose to tail behind the safety car is no fight
+            self.battles.clear()
+            self._pair_hist.clear()
+            return
         order = [self.cars[i] for i in self.order if i in self.cars]
         live = set()
         quiet = self.start_t is not None and now - self.start_t < 40.0    # everyone's nose to tail after the start
         for a, b in zip(order, order[1:]):
             if a.in_pit or b.in_pit or b.interval is None or a.stopped or b.stopped or \
-                    a.status in ("dnf", "dsq") or b.status in ("dnf", "dsq") or a.finished or b.finished:
+                    a.status in ("dnf", "dsq") or b.status in ("dnf", "dsq") or a.finished or b.finished or \
+                    (a.cls and b.cls and a.cls != b.cls):
                 continue
             key = (a.id, b.id)
             bt = self.battles.get(key)
@@ -781,27 +959,34 @@ class RaceTracker:
                     ev.append(Event("time_to_go", now, 42, (leader.id,), {"label": label}, ttl=30, key=f"t{mark}"))
 
     def _finish(self, f, now, ev):
-        leader = self.leader()
-        if self.winner is None and leader is not None:
-            last_lap_at = getattr(self, "_last_lap_at", None)
+        # As they cross the line, not the order that has settled: a pass on the run to the flag counts.
+        order = self._sort() if self.winner is None else []
+        leader = self.cars.get(order[0]) if order else None
+        if leader is not None:
+            last_lap_at = self._last_lap_at
             won = leader.status == "finished" or (self.race_laps and leader.laps >= self.race_laps) or \
                 (last_lap_at is not None and leader.laps > last_lap_at) or (leader.player and f.race_over)
             if won:
-                self.winner, self.finished = leader.id, True
-                leader.finished = True
-                self._laps_at_win = {c.id: c.laps for c in self.cars.values()}
+                self.winner, self.finished, self.order = leader.id, True, order
+                leader.finished, leader.final_pos = True, 1
+                # (one that crossed the line right behind the winner, in this same update, has finished too)
+                self._laps_at_win = {c.id: getattr(c, "laps_before", None) or c.laps
+                                     if (leader.dist or 0) - (c.dist or 0) < 0.5 else c.laps
+                                     for c in self.cars.values()}
                 ev.append(Event("winner", now, 100, (leader.id,), {}, ttl=30, key="winner"))
         if self.winner is None:
             return
+        order = order or self._sort()
         for c in self.cars.values():
-            if c.finished or c.gone:
+            if c.finished or c.gone or c.status in ("dnf", "dsq"):
                 continue
             done = c.status == "finished" or c.laps > self._laps_at_win.get(c.id, c.laps) or \
                 (c.player and f.race_over)
             if not done:
                 continue
             c.finished = True
-            pos = self.pos_of(c.id) or c.position
+            pos = order.index(c.id) + 1 if c.id in order else c.position
+            c.final_pos = pos or None
             if c.player:
                 ev.append(Event("player_finish", now, 88, (c.id,), {"pos": pos, "grid": c.grid}, ttl=40,
                                 key="pfin"))
@@ -864,12 +1049,19 @@ class RaceTracker:
                 if e.get("phase") == "deployed" and e.get("kind") in ("sc", "vsc"):
                     self._sim_keys["sc_dep"] = True
                     ev.append(Event("caution", now, 90, (), {"kind": e["kind"]}, ttl=15, key=f"caution{int(now)}"))
-                elif e.get("phase") == "in":
+                elif e.get("kind") == "formation":
+                    self._sim_formation = e.get("phase") == "deployed" and not self.started
+                elif e.get("phase") == "in" and e.get("kind") != "vsc":     # (a virtual one has nobody to come in)
                     ev.append(Event("sc_in", now, 80, (), {"kind": e.get("kind")}, ttl=15, key=f"scin{int(now)}"))
-            elif k == "lights_out" and not self.started:
+            elif k == "lights_out" and (not self.started or (
+                    self.start_t is not None and now - self.start_t > 20 and not any(c.peak_laps for c in self.cars.values()))):
+                # (already 'started' with nobody a lap in: that was the formation lap)
                 self._sim_keys["lights"] = True
+                self._sim_formation = False
+                for c in self.cars.values():
+                    c.stopped, c.slow_since = False, None
                 self._start(now, ev, standing=True)
-                ev.append(Event("start", now, 100, (), {"standing": True}, ttl=6, key="start"))
+                ev.append(Event("start", now, 100, (), {"standing": True}, ttl=6, key="lights"))
 
     # ------------------------------------------------------------------ views
     def car(self, cid) -> Optional[Car]:

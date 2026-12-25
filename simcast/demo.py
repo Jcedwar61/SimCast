@@ -51,10 +51,6 @@ def speed_at(p):
     return a + (b - a) * (x - i)
 
 
-def base_lap_time():
-    return sum(TRACK_LEN / len(PROFILE) / (v / 3.6) for v in PROFILE)
-
-
 class DemoCar:
     def __init__(self, k, name, pace, rng, laps=8):
         self.id, self.name, self.pace = k, name, pace
@@ -77,7 +73,7 @@ class DemoCar:
 
     @property
     def laps(self):
-        return max(0, int(math.floor(self.dist))) if self.dist >= 0 else 0
+        return int(self.dist) if self.dist > 0 else 0
 
     @property
     def pct(self):
@@ -131,25 +127,25 @@ class DemoRace:
                 continue
             if c.lap_start is None:
                 c.lap_start = self.t
-            v = speed_at(c.pct) / c.pace / c.lap_noise
+            pct, laps = c.dist % 1.0, c.laps
+            v = speed_at(pct) / c.pace / c.lap_noise
             if self.t - self.grid_wait < 6.0:                  # getting away from the grid
                 v *= 0.35 + 0.65 * (self.t - self.grid_wait) / 6.0
             # pit stop: through the pit lane on its pit lap
-            if c.laps == c.pit_lap and not c.pitted and c.pct >= PIT_ENTRY and c.status is None:
+            if laps == c.pit_lap and not c.pitted and pct >= PIT_ENTRY and c.status is None:
                 c.in_pit, c.pitted, c.stop_left = True, True, 7.0 + self.rng.random() * 2.5
             if c.in_pit:
                 v = PIT_SPEED
-                if c.stop_left > 0 and 0.995 > c.pct > 0.985 or (c.stop_left > 0 and c.pct < 0.01):
+                if c.stop_left > 0 and (0.995 > pct > 0.985 or pct < 0.01):
                     c.stop_left -= dt
                     v = 0.0
-                if PIT_EXIT <= c.pct < 0.5 and c.stop_left <= 0:
+                if PIT_EXIT <= pct < 0.5 and c.stop_left <= 0:
                     c.in_pit = False
             if c.finished_at is not None:
                 v = min(v, 110.0)                              # cool-down lap
             # scripted spin and retirement
-            for what in ("spin", "retire"):
-                ev = getattr(self, what)
-                if ev and ev[0] is c and c.laps == ev[1] and c.pct >= ev[2] and what not in self.done_events:
+            for what, ev in (("spin", self.spin), ("retire", self.retire)):
+                if ev and ev[0] is c and laps == ev[1] and pct >= ev[2] and what not in self.done_events:
                     self.done_events.add(what)
                     c.stop_until = self.t + (6.0 if what == "spin" else 1e9)
                     if what == "retire":
@@ -162,8 +158,15 @@ class DemoRace:
             if c.speed <= 0 or c.status == "dnf":
                 continue
             adv = c.speed / 3.6 * dt / TRACK_LEN
-            ahead = next((a for a in order[:i][::-1] if a.status != "dnf" and not a.in_pit and not c.in_pit
-                          and a.speed > 40 and 0 < (a.dist - c.dist) * TRACK_LEN < 40), None)
+            ahead = None
+            for j in range(i - 1, -1, -1) if not c.in_pit else ():
+                a = order[j]
+                gap_m = (a.dist - c.dist) * TRACK_LEN
+                if 0 < gap_m < 40 and a.speed > 40 and not a.in_pit and a.status != "dnf":
+                    ahead = a
+                    break
+                if gap_m > 100:                                # (they've moved a few metres at most since the sort)
+                    break
             if ahead is not None and c.finished_at is None and ahead.finished_at is None:
                 gap_m = (ahead.dist - c.dist) * TRACK_LEN
                 zone = next((z for z in PASS_ZONES if z[0] <= c.pct < z[1]), None)

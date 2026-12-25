@@ -24,6 +24,41 @@ each other: while SimCoach's coach or crew speaks, the booth drops under them an
 * **Linux / Steam Deck:** [install-simcast-wine.sh](install-simcast-wine.sh) installs SimCast into the sim's
   own Proton prefix (see below).
 
+### What's new in 1.23
+* **The AI booth can be free.** Groq and OpenRouter join Google Gemini as providers with a free tier: make a key on
+  their site (no card needed), paste it in *Settings → AI*, and the booth talks for nothing. **Free AI goes first**
+  (a switch in *Settings → AI*, on by default): Groq answers the big moments, Gemini writes the conversations and the
+  race reports. Free tiers have limits, so when one is used up the next free one takes over, and a paid key (OpenAI,
+  DeepSeek, Claude) only if you've added one. Switch it off to have your paid AI answer first, as before. Only have
+  paid keys? Nothing changes.
+* **Every session gets its own show.** The race after qualifying, and a race you restart, now get their intro, start,
+  winner and podium; before, the booth could stay silent for a restarted race.
+* **Fewer wrong calls:** a pause no longer looks like a crash, places changed in the pits aren't overtakes, penalties
+  and safety cars aren't missed between updates, stages already run aren't announced when you join a NASCAR race late,
+  and a good deal of wording is put right.
+* **Formation laps, safety cars and photo finishes are called properly:** a formation lap isn't the start, nobody is
+  "fighting" or setting fastest laps behind the safety car, a pass on the line decides the winner, laps the sim doesn't
+  count aren't best laps, and the booth stays on air until the podium and your car are home.
+* **Big fields are followed properly:** with cars swapping places all the time, a pass or a finishing position further up
+  could be missed or called wrong. A car that drops out no longer turns up in the order again, and when everybody
+  leaves after the race the booth signs off instead of starting a new show.
+* **The AI booth reads out only the words:** no "asterisk", "(laughs)", emojis or "Ben:" when a model writes them, and a
+  reply that's cut short still airs the lines that are whole.
+* **Pausing works in every sim:** F1, Forza, EA WRC and DiRT Rally 2.0 send nothing while they're paused, and SimCast
+  took that for the end: the race started again, or a rally stage never got its finish. Now it carries on (with the game
+  on the same PC). And while a game is paused or closed, the booth waits instead of talking on.
+* **Less repetition:** in a quiet race the booth no longer says the same line about your car over and over.
+* **A slow or dead voice service doesn't hold up the booth:** a stand-in says the line within seconds, and a big
+  moment cuts in at once even while another line's voice is still being made. An AI service that stalls is passed over
+  for the next one.
+* **Your settings are safer:** a settings file SimCast can't read is kept (as *config.json.bad*) instead of being
+  written over, scrolling the settings page no longer changes the drop-downs, a changed F1 or Forza port works
+  without a restart, and SimCast closes fully when you close it.
+* A driver swap in ACC changes the name on air, a stage restarted in AC Rally starts over, and the captions window
+  comes back onto the screen when its monitor is gone.
+* Real races from Historic Roster: files from its earlier versions are read again.
+* **Chatterbox voices are gone.** A commentator who had one goes back to the default voice.
+
 ### What's new in 1.22
 * **Claude joins the AI booth.** Add an Anthropic key in *Settings → AI* and Claude can call the race, write the
   booth's conversations or the race reports, like OpenAI, Gemini and DeepSeek (and take over when one of them is
@@ -323,33 +358,33 @@ make (the shared memory setting in Automobilista 2 and Project CARS, Forza's Dat
 * **OpenAI** voices (with your OpenAI key): every line is spoken with its own direction and feeling.
 * **ElevenLabs** voices (with your ElevenLabs key): the voices on your account, the most emotional of all; each
   line's mood goes in as a cue (*[excited]*, *[sighs]*, *[laughs]*).
-* **Chatterbox** voices (with a Chatterbox server on your PC): expressive and free; the emotion of each line is
-  set by its mood and the size of the moment. A second server can take the booth's chatter.
 
-The free voices can only change pace, pitch and volume, so "angry" mostly sounds faster and louder; OpenAI,
-ElevenLabs and Chatterbox voices carry real emotion.
+The free voices can only change pace, pitch and volume, so "angry" mostly sounds faster and louder; OpenAI
+and ElevenLabs voices carry real emotion.
 
 Pick a voice for each commentator, and where it plays: **Settings → Voices → Play on** (headset, speakers,
 VR headset). If a voice's service can't be reached, the line is spoken by Kokoro, then Google, then Windows'
 own voice: the booth never goes silent.
 
 ### AI commentary (optional)
-The booth calls every moment from its own lines, instantly. Add an **OpenAI, Google Gemini, DeepSeek or Anthropic (Claude)** key
-(Settings → AI) and the booth writes its own conversation from the live race: the analyst answers the lead's
+The booth calls every moment from its own lines, instantly. Add a **free** key from **Groq, Google Gemini or OpenRouter**, or a
+paid one from **OpenAI, DeepSeek or Anthropic (Claude)** (Settings → AI), and the booth writes its own conversation from the live race: the analyst answers the lead's
 calls and argues with them, the pit reporter is brought in when the stops are the story, quiet spells become a real
 back-and-forth (a debate, a question, a side conversation), predictions are remembered and settled, and there's a
 proper sign-off. With two keys, a **second AI** writes the conversations while the first answers the big moments
-(*Settings → AI → Conversations*; Automatic uses DeepSeek when it has a key). **Models are picked automatically**
+(*Settings → AI → Conversations*; Automatic uses a free one, or else DeepSeek, when it has a key). **Models are picked automatically**
 for each job: the quickest good one for reactions (streamed, so the first line is spoken while the rest is still
 being written) and the strongest writer for conversations; you can choose another from the list. With more than
-one key, it moves to another provider if one is down. The AI only gets the race data, the booth's memory of
+one key, it moves to another provider if one is down or at its limit. **Free AI goes first** unless you switch that
+off: paid keys then only step in when the free ones can't answer. (Google may use what's sent to Gemini's free tier to
+improve its products; SimCast sends race data, not your settings or keys.) The AI only gets the race data, the booth's memory of
 earlier races and strict rules: no invented facts, drivers by name, no repeats. *Settings → AI* shows a rough cost
 for the race so far.
 
 ### Real races from Historic Roster
 When Historic Roster (a race launcher for Assetto Corsa) sets up a recreation of a real race, the booth knows the
-real one behind it: the event (as the race name, unless you've typed one), the date, the real grid and pole, the
-race-day weather and whose seat you took. The AI booth talks about the real day, and once your race is over the
+real one behind it: the event (as the race name, unless you've typed one), the date, the real grid and pole,
+and the race-day weather. The AI booth talks about the real day, and once your race is over the
 wrap-up compares it with what really happened (*Settings → Booth → Real result*: after the finish, any time or
 never). The start screen shows the race Historic Roster has set up. Nothing changes for other races.
 
@@ -408,7 +443,7 @@ simcast/race.py              the race model: timing loops, gaps, overtakes, batt
 simcast/solo.py              one-car coverage and rally stages (best runs in %APPDATA%\SimCast\stages.json)
 simcast/director.py          what goes on air, when, and what gets cut off
 simcast/writer.py            the instant lines, in three voices
-simcast/ai.py, providers.py  the AI booth; OpenAI / Gemini / DeepSeek / Claude, a model for each job, streamed reactions
+simcast/ai.py, providers.py  the AI booth; Groq / Gemini / OpenRouter (free), OpenAI / DeepSeek / Claude, a model for each job, streamed reactions
 simcast/claude.py            Claude, through Anthropic's own SDK
 simcast/persona.py, banter.py  pronouns, personality, emotion, sponsors, outbursts and random conversations
 simcast/cockpit.py           driving mode: quiet while the driver is busy
@@ -417,8 +452,7 @@ simcast/memory.py, roster.py  the booth's memory across races; the league roster
 simcast/stream.py, recap.py  OBS captions page, Twitch chat; the post-race recap
 simcast/simhub.py            the SimHub link: the booth's values for the SimHub plugin, and its buttons
 simcast/eleven.py, usage.py  ElevenLabs voices; the cost estimate
-simcast/chatterbox.py        Chatterbox voices from local servers (main and second), routing and fallback
-simcast/audio.py             voices (Microsoft, Kokoro, Google, OpenAI, ElevenLabs, Chatterbox), fallback, playback, interruptions
+simcast/audio.py             voices (Microsoft, Kokoro, Google, OpenAI, ElevenLabs), fallback, playback, interruptions
 simcast/detect.py            the supported sims installed on this PC (Steam libraries, iRacing, EA app)
 simcast/gamesetup.py         EA WRC, DiRT Rally 2.0, F1 25, ACC and Assetto Corsa set up for SimCast
 simcast/gui.py, guide.py     the window, settings, captions window, the guide

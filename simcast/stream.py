@@ -15,6 +15,7 @@ import random
 import re
 import socket
 import ssl
+import sys
 import threading
 import time
 from collections import deque
@@ -43,8 +44,9 @@ const keep = parseInt(new URLSearchParams(location.search).get("lines") || "2", 
 let seq = -1;
 async function poll() {
   try {
-    const r = await fetch("/lines?since=" + seq, {cache: "no-store"});
+    const r = await fetch("/lines?since=" + seq + "&v=2", {cache: "no-store"});
     const d = await r.json();
+    if (d.seq < seq) seq = -1;             // SimCast was restarted: its lines are numbered from 1 again
     for (const ln of d.lines) {
       seq = Math.max(seq, ln.seq);
       const el = document.createElement("div");
@@ -66,6 +68,11 @@ async function poll() {
 poll();
 </script></body></html>
 """
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = sys.platform != "win32"      # on Windows it would let a second program take the port
 
 
 class CaptionServer:
@@ -100,19 +107,23 @@ class CaptionServer:
                     m = re.search(r"since=(-?\d+)", self.path)
                     since = int(m.group(1)) if m else -1
                     out = []
-                    for ln in list(lines_fn())[-12:]:
+                    lines = list(lines_fn())[-12:]
+                    newest = lines[-1].get("seq", -1) if lines else -1
+                    if since > newest and "v=2" in self.path:
+                        since = -1
+                    for ln in lines:
                         if ln.get("seq", -1) > since:
                             out.append({"seq": ln["seq"], "name": ln.get("name", ""), "text": ln.get("text", ""),
                                         "colour": COLOURS.get(ln.get("who"), "#4fc3f7")})
                     if since < 0:
                         out = out[-1:]                     # a fresh page starts with the latest line only
-                    self._send(json.dumps({"lines": out}), "application/json")
+                    self._send(json.dumps({"lines": out, "seq": newest}), "application/json")
                 elif self.path in ("/", "/index.html") or self.path.startswith("/?"):
                     self._send(PAGE, "text/html; charset=utf-8")
                 else:
                     self.send_error(404)
         try:
-            self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), H)
+            self.httpd = _Server(("127.0.0.1", self.port), H)
         except OSError as e:
             self.log(f"Captions for OBS: port {self.port} is in use ({e}). Pick another in Settings > Stream.")
             self.httpd = None
@@ -165,6 +176,9 @@ def usable(text, only_prefix=""):
     return t
 
 
+CHECK_EVERY = 1.0        # seconds between safety checks: each is a web request, and chat waits for it
+
+
 class TwitchChat:
     """Anonymous, read-only Twitch IRC. messages: the recent usable ones as (user, text, time)."""
 
@@ -175,6 +189,7 @@ class TwitchChat:
         self.allow_fn = allow_fn                 # assist.Moderator.allow: an AI safety check before the booth sees it
         self.messages: deque = deque(maxlen=30)
         self.used: set = set()
+        self._checked = -1e9                     # when the last safety check was asked for
         self._stop = threading.Event()
         self._thread = None
         self.connected_to = ""
@@ -195,9 +210,14 @@ class TwitchChat:
         text = usable(m.group("text"), self.prefix_fn() or "")
         if not text:
             return None
-        if self.allow_fn is not None and not self.allow_fn(text):
-            return None
-        msg = (m.group("user"), text, time.monotonic() if now is None else now)
+        at = time.monotonic() if now is None else now
+        if self.allow_fn is not None:
+            if now is None and at - self._checked < CHECK_EVERY:
+                return None                      # a busy chat: the booth needs a few of these, not all of them
+            self._checked = at
+            if not self.allow_fn(text):
+                return None
+        msg = (m.group("user"), text, at)
         self.messages.append(msg)
         return msg
 
@@ -222,10 +242,13 @@ class TwitchChat:
                 self.connected_to = ""
                 time.sleep(2.0)
                 continue
+            t0 = time.monotonic()
             try:
                 self._session(chan)
                 delay = 2.0
             except Exception as e:
+                if time.monotonic() - t0 > 60:                   # it was connected: a new problem, not the same one
+                    delay = 2.0
                 self.connected_to = ""
                 self.log(f"Twitch chat: {type(e).__name__}: {e}; trying again in {int(delay)} s")
                 time.sleep(delay)

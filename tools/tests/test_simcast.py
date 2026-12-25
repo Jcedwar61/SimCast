@@ -8,7 +8,7 @@ import sys
 
 import tempfile
 
-from _common import REPO, check, done
+from _common import REPO, check, done, races
 
 os.environ["APPDATA"] = tempfile.mkdtemp(prefix="simcast-test-")
 for _k in ("OPENAI_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY"):
@@ -249,6 +249,8 @@ while t < 240:
     t += 1 / 20
 w, said = quiet_spell(trq)
 check(len(said) > 35, f"stories: the booth keeps talking through a quiet race ({len(said)} lines)")
+again = [t for i, (t, ln) in enumerate(said) if any(ln.text == x.text for _, x in said[max(0, i - 12):i])]
+check(not again, f"stories: without saying the same thing over and over ({again})")
 check(any(st.kind == "battle" for st in w.stories.values()) or said, "stories: a battle thread gets opened")
 fl = [ln.who for _, ln in said if ln.who in ("lead", "analyst")]
 best = run = 1
@@ -318,10 +320,7 @@ check(not [ln.text for ln in sp if "Mia" in ln.text or ln.who == "pit"],
       "pit lane: with the reporter switched off, nobody throws to them")
 
 # side conversations: the booth drifts into them between stories, never the same one twice in a race
-asides = []
-for sd in (3, 7, 11):
-    cast = headless_run(laps=8, seed=sd, log=lambda m: None)
-    asides.append(set(cast.director.writer.asides_done))
+asides = [set(r["asides"]) for r in races([dict(laps=8, seed=sd) for sd in (3, 7, 11)])]
 check(sum(len(a) for a in asides) >= 3, f"asides: side conversations come up in a race ({asides})")
 check(all(len(a) <= 11 for a in asides), "asides: each one at most once per race")
 
@@ -495,7 +494,9 @@ providers.openai_client = lambda key, base=None: _FakeClient(
 providers.detect_models(cfg, "openai")
 providers.detect_models(cfg, "gemini")
 check(providers.ai_model(cfg, "openai") == "gpt-6.1-terra", "AI: OpenAI picks the best model this key can use")
-check(providers.ai_model(cfg, "gemini") == "gemini-3.1-pro-preview", "AI: Gemini too (ids without 'models/')")
+check(providers.ai_model(cfg, "gemini") == "gemini-3.5-flash-lite", "AI: Gemini too, on a model its free tier has")
+check(providers.ai_model(dict(cfg, ai_free_first=False), "gemini") == "gemini-3.1-pro-preview",
+      "AI: ... and its Pro model when free AI doesn't go first (ids without 'models/')")
 check(providers.tts_model(cfg) == "gpt-6-luna-tts", "AI: the newest OpenAI speech model is picked for OpenAI voices")
 check("gpt-4o" not in providers.model_choices(cfg, "openai") and "text-embedding-3" not in providers.model_choices(cfg, "openai"),
       "AI: retired and non-chat models aren't offered")
@@ -1069,17 +1070,18 @@ check("a proper television booth" in prompt and "no swearing" in prompt, "person
 from simcast import banter  # noqa: E402
 SWEARS = ("bloody", "hell", "shit", "damn", "sod ", "f...", "jesus")
 loud_said, clean_said = [], []
-for sd in range(4):
-    c = headless_run(laps=8, seed=sd, cfg=dict(booth_tone="unhinged", swearing=True, banter="lots",
-                                               race_sponsor="Acme Oil"), log=lambda m: None)
-    loud_said += [ln.text for _, ln in c.audio.spoken]
-    c = headless_run(laps=8, seed=sd, cfg=dict(booth_tone="unhinged", swearing=False, banter="lots"), log=lambda m: None)
-    clean_said += [ln.text for _, ln in c.audio.spoken]
+loud = dict(booth_tone="unhinged", swearing=True, banter="lots", race_sponsor="Acme Oil")
+clean = dict(booth_tone="unhinged", swearing=False, banter="lots")
+ran = races([dict(laps=8, seed=sd, cfg=cf) for cf in (loud, clean) for sd in range(4)])
+for r in ran[:4]:
+    loud_said += [text for _, text, _, _ in r["lines"]]
+for r in ran[4:]:
+    clean_said += [text for _, text, _, _ in r["lines"]]
+moods = [mood for _, _, _, mood in ran[-1]["lines"]]
 outb = {t.split("{")[0][:18] for _, _, _, t in banter.OUTBURSTS}
 check(any(any(t.startswith(o) for o in outb if o) for t in loud_said), "personality: the unhinged booth has outbursts")
-check(any(ln.mood for _, ln in c.audio.spoken), "emotion: the instant lines carry a mood")
-check(any(ln.mood == "angry" or ln.mood == "gutted" for sd in range(1) for _, ln in c.audio.spoken) or
-      any(ln.mood in ("shocked", "thrilled") for _, ln in c.audio.spoken), "emotion: the big moments sound like it")
+check(any(moods), "emotion: the instant lines carry a mood")
+check(any(m in ("angry", "gutted", "shocked", "thrilled") for m in moods), "emotion: the big moments sound like it")
 from simcast import audio as audio_mod  # noqa: E402
 from simcast.writer import Line as _L  # noqa: E402
 calm_p = audio_mod._prosody(_L("lead", "x", 1, "gutted"), {"booth_tone": "broadcast"})
@@ -1107,7 +1109,7 @@ booth.sync = True
 headless_run(laps=3, seed=3, booth=booth, cfg=nm, log=lambda m: None)
 check(any('EVENT: this race is called "2026 Las Vegas Grand Prix" and it\'s being run at' in m["content"] for c_ in calls for m in c_),
       "race name: reaches the AI booth")
-w = c.director.writer
+w = headless_run(laps=3, seed=3, cfg=clean, log=lambda m: None).director.writer
 check(persona.car_make("GT3 #12") == "" and persona.car_make("LMP2") == "", "sponsors: a class isn't a make")
 w.cfg = dict(w.cfg, race_sponsor="Acme Oil", banter="lots")
 reads = []
@@ -1155,8 +1157,9 @@ check(any(t.startswith("AI-FILLER") for t in said) and any(t.startswith("AI-REAC
 check(providers.best_model(DEFAULTS, "deepseek", "react") == "deepseek-chat" and
       providers.best_model(DEFAULTS, "deepseek", "convo") == "deepseek-v4-pro",
       "models: DeepSeek reacts with its quick model and talks with its strongest")
-check(providers.best_model(DEFAULTS, "gemini", "convo") == "gemini-3.1-pro-preview" and
-      providers.best_model(DEFAULTS, "gemini", "react") == "gemini-3.5-flash", "models: so does Gemini")
+paid_first = dict(DEFAULTS, ai_free_first=False)
+check(providers.best_model(paid_first, "gemini", "convo") == "gemini-3.1-pro-preview" and
+      providers.best_model(paid_first, "gemini", "react") == "gemini-3.6-flash", "models: so does Gemini")
 oc = providers.best_model(DEFAULTS, "openai", "convo")
 check(oc in providers.OPENAI_MODELS and "mini" not in oc and "reasoner" not in oc,
       f"models: OpenAI talks with a full-size model ({oc})")
@@ -1277,6 +1280,7 @@ hk.step()
 check(fired == ["skip", "me"], f"hotkeys: a wheel button and a key fire their actions once per press ({fired})")
 got = []
 hk.learn(got.append)
+hk.step()                                                     # (what's down already isn't the answer)
 pad.down = {"key:F9", "joy:Wheel#0", "joy:Wheel#5"}
 hk.step()
 check(got == ["joy:Wheel#5"] and fired == ["skip", "me"], "hotkeys: Set takes the next button pressed, and does nothing else")
@@ -1534,7 +1538,7 @@ rpath = rr.director.recap_path
 check(rpath and os.path.exists(rpath), f"recap: written after the race ({rpath})")
 rtext = open(rpath, encoding="utf-8").read() if rpath else ""
 chap = rtext.split("```")[1].strip().splitlines() if "```" in rtext else []
-check(chap and chap[0] == "0:00 Lights out" and chap[-1].endswith("The finish") and len(chap) >= 3,
+check(chap and chap[:2] == ["0:00 Before the race", "1:30 Lights out"] and chap[-1].endswith("The finish") and len(chap) >= 3,
       f"recap: YouTube chapters from 0:00 to the finish ({chap})")
 secs = []
 for c in chap:
@@ -2222,103 +2226,13 @@ finally:
     else:
         sys.modules["anthropic"] = _real_anthropic
 
-# ---------------------------------------------------------------- Chatterbox, against stand-in local servers
-import threading  # noqa: E402
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
-from simcast import chatterbox  # noqa: E402
-
-cb_seen = []
-
-
-def _cb_handler(name, plain_only, voices):
-    class H(BaseHTTPRequestHandler):
-        def log_message(self, *a):
-            pass
-
-        def _send(self, code, data, ctype):
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        def do_GET(self):
-            if voices is not None and self.path == "/v1/audio/voices":
-                return self._send(200, json.dumps(voices).encode(), "application/json")
-            self._send(404, b"{}", "application/json")
-
-        def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            cb_seen.append((name, self.path, body))
-            if plain_only and "exaggeration" in body:
-                return self._send(422, b'{"detail": "extra fields not permitted"}', "application/json")
-            self._send(200, b"RIFF\x24\x00\x00\x00WAVEfake", "audio/wav")
-    return H
-
-
-cb_servers = []
-for _name, _plain, _voices in (("gpu", False, {"voices": [{"name": "Emily.wav"}, {"name": "Rory_Irish"}]}),
-                               ("cpu", True, None)):
-    _srv = ThreadingHTTPServer(("127.0.0.1", 0), _cb_handler(_name, _plain, _voices))
-    threading.Thread(target=_srv.serve_forever, daemon=True).start()
-    cb_servers.append(_srv)
-gpu_url, cpu_url = (f"http://127.0.0.1:{s_.server_port}" for s_ in cb_servers)
-chatterbox.reset()
-check(chatterbox.norm_url("localhost:8004/") == "http://localhost:8004" and
-      chatterbox.norm_url("http://127.0.0.1:4123/v1") == "http://127.0.0.1:4123" and chatterbox.norm_url(" ") == "",
-      "Chatterbox: a server address typed any way works")
-ccfg = clean_config(dict(DEFAULTS, chatterbox_url=gpu_url.replace("http://", "") + "/", chatterbox_url2=cpu_url,
-                         booth_tone="broadcast"))
-check(ccfg["chatterbox_url"] == gpu_url and chatterbox.servers(ccfg) == [gpu_url, cpu_url],
-      "Chatterbox: the main and the second server from Settings")
-check(chatterbox.voices(dict(DEFAULTS)) == [] and
-      chatterbox.voices(ccfg) == [("Default voice - Chatterbox (your server)", "chatterbox:default")],
-      "Chatterbox: no server, no voices; a server, its default voice at least")
-cv = chatterbox.fetch_voices(ccfg)
-check([v for _, v in cv] == ["chatterbox:default", "chatterbox:Emily.wav", "chatterbox:Rory_Irish"] and
-      cv[1][0] == "Emily - Chatterbox (your server)" and chatterbox.voices(ccfg) == cv,
-      f"Chatterbox: the server's voices are listed ({cv})")
-check(chatterbox.delivery(ccfg, 0, "") == (0.5, 0.5, 1.0) and
-      chatterbox.delivery(dict(ccfg, booth_tone="unhinged"), 3, "thrilled", 6) == (1.2, 0.25, 1.06),
-      f"Chatterbox: calm lines plain, big moments in a loud booth full of feeling "
-      f"({chatterbox.delivery(dict(ccfg, booth_tone='unhinged'), 3, 'thrilled', 6)})")
-cb_wav = os.path.join(tempfile.mkdtemp(), "line.wav")
-check(chatterbox.synth(ccfg, "Emily.wav", "Into the lead!", cb_wav, energy=3, mood="excited", priority=90) == gpu_url
-      and cb_seen[-1][0] == "gpu" and cb_seen[-1][1] == "/v1/audio/speech" and cb_seen[-1][2]["voice"] == "Emily.wav"
-      and cb_seen[-1][2]["exaggeration"] > 0.5 and cb_seen[-1][2]["response_format"] == "wav"
-      and open(cb_wav, "rb").read().startswith(b"RIFF"), f"Chatterbox: a big call goes to the main server ({cb_seen[-1]})")
-n0 = len(cb_seen)
-check(chatterbox.synth(ccfg, "default", "Quiet out there.", cb_wav, priority=20) == cpu_url and
-      [c[0] for c in cb_seen[n0:]] == ["cpu", "cpu"] and "exaggeration" not in cb_seen[-1][2] and
-      cb_seen[-1][2]["voice"] == "alloy", "Chatterbox: chatter goes to the second server, sent plain when it "
-                                          "doesn't take the extra settings")
-n0 = len(cb_seen)
-chatterbox.synth(ccfg, "default", "Still quiet.", cb_wav, priority=20)
-check(len(cb_seen) == n0 + 1 and "exaggeration" not in cb_seen[-1][2], "Chatterbox: ... and that's remembered")
-chatterbox.synth(ccfg, "default", "Lights out!", cb_wav, priority=90)
-check(cb_seen[-1][0] == "gpu" and "voice" not in cb_seen[-1][2] and "exaggeration" in cb_seen[-1][2],
-      "Chatterbox: the default voice is the server's own (no voice sent)")
-chatterbox._busy[cpu_url] = 1
-check(chatterbox.route(ccfg, 20) == [gpu_url, cpu_url] and chatterbox.route(ccfg, 90) == [gpu_url, cpu_url],
-      "Chatterbox: chatter moves to the main server while the second one is busy")
-chatterbox._busy[cpu_url] = 0
-cb_servers[1].shutdown()
-cb_servers[1].server_close()
-check(chatterbox.synth(ccfg, "default", "Anyone there?", cb_wav, priority=20) == gpu_url and
-      chatterbox.route(ccfg, 20) == [gpu_url], "Chatterbox: a server that's off is skipped, and left alone a while")
-cb_servers[0].shutdown()
-cb_servers[0].server_close()
-chatterbox._down.clear()
-try:
-    chatterbox.synth(ccfg, "default", "Hello?", cb_wav, priority=90)
-    cb_err = "nothing raised"
-except Exception as e:
-    cb_err = type(e).__name__
-check(cb_err != "nothing raised", f"Chatterbox: with both servers off the line fails ({cb_err}) ...")
-check(audio_mod.engine_of("chatterbox:Emily.wav") == ("chatterbox", "Emily.wav"), "Chatterbox: its voice ids")
-cb_audio = audio_mod.BroadcastAudio.__new__(audio_mod.BroadcastAudio)
-cb_audio.cfg_fn = lambda: dict(ccfg, lead_voice="chatterbox:Emily.wav")
-cb_audio._tmp, cb_audio.log, cb_audio.engine_note = tempfile.mkdtemp(), (lambda m: None), ""
+# ---------------------------------------------------------------- a voice that can't be reached
+check(audio_mod.engine_of("eleven:abc") == ("eleven", "abc") and
+      clean_config(dict(DEFAULTS, lead_voice="chatterbox:Emily.wav"))["lead_voice"] == DEFAULTS["lead_voice"],
+      "voices: a Chatterbox voice from SimCast 1.22 becomes the default one")
+sv_audio = audio_mod.BroadcastAudio.__new__(audio_mod.BroadcastAudio)
+sv_audio.cfg_fn = lambda: dict(DEFAULTS, lead_voice="eleven:abc")
+sv_audio._tmp, sv_audio.log, sv_audio.engine_note = tempfile.mkdtemp(), (lambda m: None), ""
 spoke = []
 
 
@@ -2328,16 +2242,15 @@ def _stub_kokoro(ln, voice, cfg, path):
         fh.write(b"RIFFkokoro")
 
 
-cb_audio._synth_kokoro = _stub_kokoro
+sv_audio._synth_kokoro = _stub_kokoro
 _real_usable, audio_mod.kokoro_usable = audio_mod.kokoro_usable, (lambda: True)
 try:
     from simcast.writer import Line  # noqa: E402
-    got = cb_audio._synth(Line("lead", "Hello?", 2), 90)
+    got = sv_audio._synth(Line("lead", "Hello?", 2))
 finally:
     audio_mod.kokoro_usable = _real_usable
-check(got and got.endswith(".wav") and spoke and "chatterbox" in cb_audio.engine_note,
-      f"Chatterbox: ... and Kokoro says it instead ({cb_audio.engine_note})")
-chatterbox.reset()
+check(got and got.endswith(".wav") and spoke and "kokoro" in sv_audio.engine_note,
+      f"voices: no ElevenLabs key, so Kokoro says the line instead ({sv_audio.engine_note})")
 
 kpath = os.path.join(tempfile.mkdtemp(), "config.json")
 save_config(dict(DEFAULTS, openai_api_key="sk-plain"), kpath)

@@ -148,6 +148,7 @@ class Hotkeys:
         self.source = source
         self._down = set()
         self._learn = None                                # (callback, deadline) while Settings waits for a press
+        self._ignore = False                              # what is down when a Set starts doesn't count
         self._stop = threading.Event()
         self._thread = None
 
@@ -164,7 +165,15 @@ class Hotkeys:
 
     def learn(self, callback, timeout=10.0):
         """The next key or button pressed is handed to callback(binding) (None after timeout) instead of acting."""
+        last, self._learn = self._learn, None
+        if last is not None:
+            last[0](None)                                 # another Set was waiting: it isn't any more
+        self._ignore = True                               # the Space or Enter that pressed Set isn't the answer
         self._learn = (callback, time.monotonic() + timeout)
+
+    def forget(self):
+        """Settings has closed: the next press acts again."""
+        self._learn = None
 
     def _run(self):
         if self.source is None:
@@ -185,9 +194,12 @@ class Hotkeys:
         now_down = set(self.source.pressed())
         fresh = now_down - self._down
         self._down = now_down
-        if self._learn is not None:
-            cb, deadline = self._learn
-            if fresh:
+        waiting = self._learn
+        if waiting is not None:
+            cb, deadline = waiting
+            if self._ignore:
+                self._ignore = False
+            elif fresh:
                 self._learn = None
                 cb(sorted(fresh)[0])
             elif time.monotonic() > deadline:

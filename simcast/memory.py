@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import threading
 import time
 
@@ -35,6 +36,7 @@ class Memory:
     def __init__(self, path, log=print):
         self.path, self.log = path, log
         self.lock = threading.Lock()
+        self._unread = False                             # the file is there but couldn't be read or copied aside
         self.data = {"races": [], "incidents": [], "calls": {}, "storylines": []}
         self.current = []                    # incidents in the race being run, written when it ends
         self.calls_now = []                  # calls settled in this race
@@ -43,7 +45,7 @@ class Memory:
     # ------------------------------------------------------------------ file
     def _load(self):
         try:
-            with open(self.path, encoding="utf-8") as fh:
+            with open(self.path, encoding="utf-8-sig") as fh:
                 d = json.load(fh)
             if isinstance(d, dict):
                 for k in ("races", "incidents"):
@@ -56,12 +58,21 @@ class Memory:
         except FileNotFoundError:
             pass
         except Exception as e:
-            self.log(f"Memory unreadable ({e}); starting a fresh one.")
+            kept, self._unread = "", True
+            try:
+                shutil.copy2(self.path, self.path + ".bad")    # a season's worth: not lost to one bad write
+                kept, self._unread = f" The old file is kept as {self.path}.bad.", False
+            except OSError:
+                pass
+            self.log(f"Memory unreadable ({e}); starting a fresh one.{kept}")
 
     def save(self):
         try:
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
             with self.lock:                      # one save at a time, each from its own temp file
+                if self._unread and os.path.exists(self.path):
+                    shutil.copy2(self.path, self.path + ".bad")      # (if even that fails, this save does too)
+                self._unread = False
                 tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
                 with open(tmp, "w", encoding="utf-8") as fh:
                     json.dump(self.data, fh, indent=1)

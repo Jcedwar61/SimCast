@@ -8,6 +8,7 @@ need SimCoach to be installed.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import math
 import os
@@ -114,10 +115,15 @@ class Frame:
     tyre: Optional[str] = None            # the player's tyre compound, as the sim names it
     incidents: Optional[int] = None       # the player's incident points (iRacing)
     field: Optional[list] = None          # every car in the session: see field_entry()
+    formation: Optional[bool] = None      # a race: still before the start (grid, formation lap)? None: the sim doesn't say
     sim_events: Optional[list] = None     # race events the sim itself reports (F1: overtakes, fastest lap, ...)
     track_type: Optional[str] = None      # iRacing: 'road course', 'short oval', 'super speedway', 'dirt oval', ...
     track_folder: str = ""                # Assetto Corsa: the track's folder and layout as the game has them
     track_layout: str = ""                # (track is the name said on air): Historic Roster matches on these
+
+
+def _lap_time(x):
+    return float(x) if x is not None and 10.0 < x < 3600.0 else None
 
 
 def field_entry(cid, name, car, position, laps, pct, in_pit=False, last=None, best=None, status=None, pits=None,
@@ -126,18 +132,16 @@ def field_entry(cid, name, car, position, laps, pct, in_pit=False, last=None, be
     """One car of Frame.field, the whole grid, for SimCast's commentary. Times in seconds (None when the sim doesn't
     say or the value isn't believable), pct is the fraction of the current lap, laps the laps completed, status one of
     None/'running', 'finished', 'dnf', 'dsq'. Kept small and plain so a capture or a test can build one by hand."""
-    def t(x):
-        return float(x) if x is not None and 10.0 < x < 3600.0 else None
     return {"id": cid, "name": (name or "").strip() or f"Car {cid}", "car": car or "", "cls": cls or "",
             "position": max(0, int(position or 0)), "laps": max(0, int(laps or 0)),
-            "pct": float(pct) % 1.0 if pct is not None and pct == pct else 0.0, "in_pit": bool(in_pit),
-            "last": t(last), "best": t(best), "status": status, "pits": pits, "player": bool(player),
+            "pct": float(pct) % 1.0 if pct is not None and math.isfinite(pct) else 0.0, "in_pit": bool(in_pit),
+            "last": _lap_time(last), "best": _lap_time(best), "status": status, "pits": pits, "player": bool(player),
             "speed": float(speed) if speed is not None and 0.0 <= speed < 600.0 else None,
             "number": str(number).strip("# ") if number not in (None, "") else None, "team": team or None,
             "incidents": int(incidents) if isinstance(incidents, (int, float)) and 0 <= incidents < 1000 else None,
             "tyre": tyre or None,
             "penalties": int(penalties) if isinstance(penalties, (int, float)) and 0 <= penalties < 100 else None,
-            "xyz": tuple(float(v) for v in xyz) if xyz is not None and len(xyz) == 3 and all(v == v for v in xyz)
+            "xyz": tuple(float(v) for v in xyz) if xyz is not None and len(xyz) == 3 and all(map(math.isfinite, xyz))
             else None}
 
 
@@ -522,6 +526,8 @@ class ACReader(Reader):
                 fr.sim_events = evs
             if bc.session.get("type"):
                 fr.session = bc.session["type"]
+                if fr.session == "race" and bc.session.get("phase"):
+                    fr.formation = bc.session["phase"] < 5     # 3: formation lap, 5: the session itself
 
     def _crewchief(self, fr, best_ms, last_ms):
         """Other cars come from the CrewChiefEx AC app (apps/python/CrewChiefEx, on in Content Manager > Settings >
@@ -858,6 +864,7 @@ class ACEvoReader(Reader):
 
 
 
+@functools.lru_cache(maxsize=2048)
 def _car_number(vehicle_name):
     """'Ferrari AF Corse 2023 #51' -> '51' (rF2 and LMU put the number in the entry's name)."""
     m = re.search(r"#\s*(\d{1,3})\b", vehicle_name or "")
@@ -891,6 +898,8 @@ class _RF2Family(Reader):
         fr.position, fr.cars = my_plc, max(0, _i(sc_info, 104))
         finish_st = _U_b(veh, 103)[0]
         game_phase = sc_info[108]
+        if fr.session == "race" and game_phase <= 8:           # 3: formation lap, 4: the lights, 5: green
+            fr.formation = game_phase < 5
         fr.race_over = bool(fr.session == "race" and (
             finish_st == 1 or game_phase == 8 or (fr.race_laps > 0 and fr.laps_done >= fr.race_laps)
         ))
@@ -1308,6 +1317,8 @@ class AMS2Reader(Reader):
         race_st = _U_I(b, 16)[0]
         fr.session = {1: "practice", 2: "practice", 3: "qualifying", 4: "race", 5: "race",
                       6: "practice"}.get(ses_raw)
+        if fr.session == "race" and race_st in (1, 2):         # 1: not started (grid, formation lap), 2: racing
+            fr.formation = race_st == 1
         n = max(0, min(64, _i(b, 24)))
         fr.position, fr.cars = _U_I(b, pb + 84)[0], n
         laps = _U_I(b, 6572)[0]
@@ -1428,6 +1439,9 @@ class R3EReader(Reader):
                    temps if any(t > 1 for t in temps) else None, _f(b, 1400) * 60 / (2 * math.pi), wk,
                    press if any(x > 5 for x in press) else None, lap_invalid=_i(b, 1032) == 0)
         fr.session = {0: "practice", 1: "qualifying", 2: "race", 3: "practice"}.get(_i(b, 780))
+        phase = _i(b, 796)
+        if fr.session == "race" and 1 <= phase <= 6:           # 3: formation lap, 4: countdown, 5: green, 6: chequered
+            fr.formation = phase < 5
         fin_st = _i(b, 996)
         laps = _i(b, 812)
         fr.race_laps = laps if 0 < laps < 1000 else 0
@@ -1529,7 +1543,7 @@ _IR_FLAG_CAUTION, _IR_FLAG_CAUTION_WAVING = 0x4000, 0x8000
 def _ir_session_info(text):
     """The few fields SimCoach needs from iRacing's session YAML, without a YAML library."""
     def field(name, src=text):
-        m = re.search(rf"^\s*{name}:\s*(.*?)\s*$", src, re.MULTILINE)
+        m = re.search(rf"^[ \t]*{name}:[ \t]*(.*?)[ \t\r]*$", src, re.MULTILINE)
         return m.group(1).strip().strip('"') if m else None
 
     def num(v):
@@ -1544,7 +1558,8 @@ def _ir_session_info(text):
     me = num(field("DriverCarIdx"))
     info["car_idx"] = int(me) if me is not None else None
     info["car"], cars, drivers = "iRacing car", 0, {}
-    for blk in re.split(r"^\s*-\s+CarIdx:\s*", text, flags=re.MULTILINE)[1:]:
+    listed = text[max(0, text.find("DriverInfo:")):]         # the results have "- CarIdx:" lists of their own
+    for blk in re.split(r"^\s*-\s+CarIdx:\s*", listed, flags=re.MULTILINE)[1:]:
         idx = num(blk.split("\n", 1)[0])
         body = blk.split("\n- ", 1)[0]
         if idx is None:
@@ -1599,12 +1614,14 @@ class IRacingReader(Reader):
         self.m = None
         self._vars, self._layout_key = {}, None
         self._info, self._info_upd = None, None
+        self._chk_lap = None                          # laps done when the leader took the flag
 
     def close(self):
         if self.m:
             self.m.close()
             self.m = None
         self._vars, self._layout_key, self._info, self._info_upd = {}, None, None, None
+        self._chk_lap = None
 
     def connected(self):
         if not running("iracingsim"):
@@ -1668,7 +1685,15 @@ class IRacingReader(Reader):
                    race_laps=ses["laps"] if ses["type"] == "race" else 0, fuel_cap=info["fuel_cap"])
         tleft = g("SessionTimeRemain")
         fr.time_left = tleft if (tleft is not None and 0 < tleft < 86400 and not fr.race_laps) else None
-        fr.race_over = bool(ses["type"] == "race" and (g("SessionState", 0) or 0) >= 5)
+        # State 5 is the chequered flag for the leader; everyone else is still racing until they cross the line.
+        state = (g("SessionState", 0) or 0) if ses["type"] == "race" else 0
+        if state:
+            fr.formation = state < 4                           # in the car, warm-up, parade laps; then racing
+        if state < 5:
+            self._chk_lap = None
+        elif self._chk_lap is None:
+            self._chk_lap = laps_done - (1 if fr.position == 1 else 0)
+        fr.race_over = state >= 6 or (state == 5 and laps_done > self._chk_lap)
         water, oil = g("WaterTemp"), g("OilTemp")
         fr.water_temp = water if water and 1.0 < water < 250.0 else None
         fr.oil_temp = oil if oil and 1.0 < oil < 250.0 else None
@@ -1934,6 +1959,7 @@ class _UDPPort:
 
 class _UDPReader(Reader):
     port = 0
+    procs = ()                                   # the game's exe, or part of it
     fallback = None
 
     def __init__(self, port=None, fallback=None):
@@ -1981,6 +2007,8 @@ class _UDPReader(Reader):
                     pend = self.frame
                     if pend is not None and pend.restart and not f.restart:
                         f.restart = True
+                    if pend is not None and pend.sim_events:        # not read yet: they'd be lost with their frame
+                        f.sim_events = (pend.sim_events + (f.sim_events or []))[-40:]
                     self.frame, self.last_rx = f, time.monotonic()
 
     def close(self):
@@ -1991,8 +2019,15 @@ class _UDPReader(Reader):
     def parse(self, data):
         raise NotImplementedError
 
+    def silent(self):
+        """Nothing usable for two seconds: paused, in the menus, or gone."""
+        return time.monotonic() - self.last_rx >= 2.0
+
     def connected(self):
-        return not self._closed and (time.monotonic() - self.last_rx < 2.0)
+        """These games send nothing while they're paused: as long as the game runs, it's the same race."""
+        if self._closed or not self.last_rx:
+            return False
+        return not self.silent() or bool(self.procs and running(*self.procs))
 
     def read(self):
         with self.lock:
@@ -2054,6 +2089,7 @@ _U_WRC = _S_WRC.unpack_from
 
 class EAWRCReader(_UDPReader):
     name = "EA WRC"
+    procs = ("wrc.exe",)                         # (not "wrc": that's also Nacon's WRC games, wrcg.exe)
     port = WRC_PORT
     share_port = False
 
@@ -2125,7 +2161,7 @@ class F1Reader(_UDPReader):
         self.events = []
         self.race_over = False
         self.car_ahead, self.car_behind = None, None
-        self._uid = None
+        self._uid, self._restart = None, False
         super().__init__(port, fallback)
 
     @staticmethod
@@ -2169,7 +2205,7 @@ class F1Reader(_UDPReader):
         if len(d) < 29:
             return None
         fmt, yr, _ma, _mi, _pv, pid = _U_F1_HDR(d, 0)
-        if fmt not in (2023, 2024, 2025) or yr != fmt - 2000 or pid > 15:
+        if fmt not in (2023, 2024, 2025) or yr not in (0, 23, 24, 25) or pid > 15:
             return None
         me = d[27]
         if me >= 22:
@@ -2178,6 +2214,7 @@ class F1Reader(_UDPReader):
         if uid != self._uid and uid != _ZERO8:
             if self._uid is not None:
                 self._new_session()
+                self._restart = True
             self._uid = uid
         if pid == 0 and len(d) >= 29 + 22 * 60:
             cars, meta = [], []
@@ -2335,6 +2372,7 @@ class F1Reader(_UDPReader):
         fr.field = self._field(me, L)
         if self.events:
             fr.sim_events, self.events = self.events, []
+        fr.restart, self._restart = self._restart, False
         return fr
 
     def _field(self, me, tlen):
@@ -2365,7 +2403,9 @@ class F1Reader(_UDPReader):
         elif code == "COLL" and n >= 35:
             e = {"type": "collision", "car": d[33], "other": d[34]}
         elif code == "PENA" and n >= 40:
-            e = {"type": "penalty", "car": d[35], "penalty": d[33], "infringement": d[34], "seconds": d[37]}
+            if d[33] in (0, 1, 2, 4, 6):             # drive-through, stop-go, grid, time, disqualified: the rest are
+                e = {"type": "penalty", "car": d[35], "penalty": d[33],     # warnings and deleted laps
+                     "infringement": d[34], "seconds": d[37] if d[37] < 255 else 0}
         elif code == "SCAR" and n >= 35:
             e = {"type": "safety_car", "kind": {1: "sc", 2: "vsc", 3: "formation"}.get(d[33]),
                  "phase": {0: "deployed", 1: "in", 2: "returned", 3: "resume"}.get(d[34])}
@@ -2487,10 +2527,12 @@ class ForzaReader(_UDPReader):
         if self._race_t is not None and race_t < self._race_t - 2.0 and race_t < 10.0:    # a new race, a restart
             self._restart = True
             self._lap_no, self._lap_start_d, self._finished, self._lap_at = None, 0.0, None, None
+            self.lap_len = None                       # maybe another track: learnt again on the first lap
         if self._race_t is None or race_t != self._race_t:
             if self._finished is not None and race_t > self._race_t + 0.5:     # it was a pause after all
-                self._finished = None
-            self._race_t, self._race_t_since = race_t, now
+                self._finished, self._restart = None, True
+            if self._finished is None:
+                self._race_t, self._race_t_since = race_t, now
         elif self._finished is None and spd > 3.0 and self._just_lapped(now) and now - self._race_t_since >= 2.0:
             self._finish()                                                      # the clock stopped at the line
         if self._finished is not None:
@@ -2515,6 +2557,7 @@ class ForzaReader(_UDPReader):
             f.tyre_temps = temps
         f.position = pos
         f.session = "race" if pos > 0 else "practice"
+        f.formation = False if pos > 0 else None      # (Forza has no formation laps)
         self._last = f
         return f
 
@@ -2765,6 +2808,7 @@ def ac_track_name(folder, layout="", dirs=None):
     return name
 
 
+@functools.lru_cache(maxsize=2048)
 def nice_name(raw):
     """Readable track/car names from game IDs: 'ks_bmw_m4_gt3_2022' -> 'BMW M4 GT3', 'spa' -> 'Spa'."""
     if not raw:

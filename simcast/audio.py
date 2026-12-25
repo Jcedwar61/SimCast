@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as wait_for
 
 from . import persona
 from .writer import ANALYST, LEAD, PIT
@@ -141,9 +142,9 @@ def wine_numpy_guard():
 
 
 def engine_of(voice):
-    """('edge' | 'kokoro' | 'google' | 'openai' | 'eleven' | 'chatterbox', id) for a voice id."""
+    """('edge' | 'kokoro' | 'google' | 'openai' | 'eleven', id) for a voice id."""
     v = (voice or "").strip()
-    for eng in ("kokoro", "google", "openai", "eleven", "chatterbox"):
+    for eng in ("kokoro", "google", "openai", "eleven"):
         if v.lower().startswith(eng + ":"):
             return eng, v.split(":", 1)[1]
     return "edge", v or "en-GB-RyanNeural"
@@ -247,11 +248,28 @@ class SimAudio(BaseAudio):
         self.current_priority = 0
 
 
+ONLINE = ("edge", "google", "openai", "eleven")
+VOICE_TIMEOUT = 8.0                                  # seconds an online voice may take before a stand-in says the line
+VOICE_REST = 45.0                                    # a voice service that can't be reached is left alone this long
+VOICE_WAIT = 15.0                                    # the longest a line is waited for, stand-ins included
+
+
+def _unreachable(e):
+    """Couldn't the service be reached (no internet, too slow)? Not a refusal: that comes back at once each time."""
+    if getattr(e, "code", None) or getattr(e, "status_code", None) or getattr(e, "status", None):
+        return False                                 # it answered
+    n = type(e).__name__
+    return isinstance(e, (OSError, TimeoutError, asyncio.TimeoutError)) or "Timeout" in n or "Connection" in n or \
+        (n == "gTTSError" and getattr(e, "rsp", None) is None)
+
+
 TMP_KEEP = 300                                       # voice files kept in the temp folder
 
 
 class BroadcastAudio(BaseAudio):
     """Real speech through pygame (the same player SimCoach uses)."""
+    _notes: dict = {}                                    # who -> what's wrong with their voice (for the window)
+    _rest: dict = {}                                     # voice service -> when it may be tried again
 
     def __init__(self, cfg_fn, on_line=None, log=print, openai_client=None, link=None):
         super().__init__(on_line)
@@ -259,7 +277,7 @@ class BroadcastAudio(BaseAudio):
         self.link = link                                 # SimCoachLink: drop under SimCoach while it talks
         self.openai_client = openai_client
         self.q: "queue.Queue" = queue.Queue()
-        self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="tts")
+        self.pool = self._new_pool()
         self._tmp = tempfile.mkdtemp(prefix="simcast_")
         atexit.register(shutil.rmtree, self._tmp, True)
         self._gen = 0                                    # bumped by interrupt(): anything older is dropped
@@ -273,11 +291,16 @@ class BroadcastAudio(BaseAudio):
         self._sapi = None
         self.muted = False
         self.engine_note = ""
+        self._notes, self._rest = {}, {}
         self._kokoro = None
         self._kokoro_dl = False
         self._kokoro_retry = 0.0
         self._kokoro_run = threading.Lock()
         threading.Thread(target=self._run, daemon=True, name="broadcast").start()
+
+    @staticmethod
+    def _new_pool():
+        return ThreadPoolExecutor(max_workers=3, thread_name_prefix="tts")
 
     # -------------------------------------------------------------- public
     def say(self, lines, priority, now):
@@ -286,8 +309,8 @@ class BroadcastAudio(BaseAudio):
             self._queued += len(lines)
             self.current_priority = max(self.current_priority, priority) if self._playing else priority
         for ln in lines:
-            fut = self.pool.submit(self._synth, ln, priority)
             with self._lock:
+                fut = self.pool.submit(self._synth, ln)
                 self._pending = [pf for pf in self._pending if not pf[1].done()]
                 self._pending.append((gen, fut))
             self.q.put((gen, ln, priority, fut))
@@ -307,15 +330,28 @@ class BroadcastAudio(BaseAudio):
             self._gen += 1
             self._queued = 0
             # lines that won't be played: their voices needn't be made, so the cut-in's comes first
-            for _g, fut in self._pending:
-                fut.cancel()
+            busy = [fut for _g, fut in self._pending if not fut.cancel() and not fut.done()]
             self._pending = []
+            if busy:                                     # those can't be stopped: don't let the cut-in wait for them
+                self.pool.shutdown(wait=False)
+                self.pool = self._new_pool()
         try:
             import pygame
             if self._mixer and pygame.mixer.get_init():
                 pygame.mixer.music.fadeout(220)
         except Exception:
             pass
+
+    def close(self):
+        """SimCast is closing: stop talking, and don't make voices nobody will hear (their threads would keep the
+        program running after its window has gone)."""
+        self.interrupt()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+    def _note(self, who, text):
+        """What's wrong with this commentator's voice now ('': nothing), for the window."""
+        self._notes = dict(self._notes, **{who: text})
+        self.engine_note = next((n for n in self._notes.values() if n), "")
 
     def list_outputs(self):
         """Playback devices (headset, speakers...), as the Settings window lists them."""
@@ -342,12 +378,9 @@ class BroadcastAudio(BaseAudio):
     def _voice(self, who, cfg):
         return cfg.get(f"{who}_voice") or DEFAULT_VOICE.get(who, DEFAULT_VOICE[LEAD])
 
-    def _synth(self, ln, priority=50):
+    def _synth(self, ln):
         """A sound file for one line, or None. The chosen voice first; if its service can't be reached (no
-        internet, no key, a Chatterbox server that's off or too slow), Kokoro on this PC, then Google; the caller
-        falls back to Windows' own voice. priority: how big the moment is (Chatterbox sends calls and chatter to
-        different servers)."""
-        self._tls.priority = priority
+        internet, no key, too slow), Kokoro on this PC, then Google; the caller falls back to Windows' own voice."""
         cfg = self.cfg_fn()
         if cfg.get("tts") == "off":
             return None
@@ -363,24 +396,35 @@ class BroadcastAudio(BaseAudio):
             tries = [t for t in tries if t[0] != "kokoro"] or [("google", "en-US" if us else "en-GB")]
         for k, (eng, v) in enumerate(tries):
             key = hashlib.sha1(f"{eng}|{v}|{ln.energy}|{getattr(ln, 'mood', '')}|{cfg.get('booth_tone')}|{ln.who}|{cfg.get('speech_rate', 0)}|{ln.text}".encode()).hexdigest()[:20]
-            path = os.path.join(self._tmp, key + (".wav" if eng in ("kokoro", "chatterbox") else ".mp3"))
+            path = os.path.join(self._tmp, key + (".wav" if eng == "kokoro" else ".mp3"))
             if os.path.exists(path) and os.path.getsize(path) > 0:
+                try:
+                    os.utime(path)                               # used again: _prune_tmp keeps the newest
+                except OSError:
+                    pass
                 return path
+            if eng in ONLINE and time.monotonic() < self._rest.get(eng, 0.0):
+                continue                                         # it couldn't be reached a moment ago
+            # Made under a name of its own and moved into place whole: two workers making the same line (or a
+            # half-made file) never meet.
+            part = f"{path[:-4]}.{threading.get_ident()}{path[-4:]}"
             try:
-                getattr(self, "_synth_" + eng)(ln, v, cfg, path)
-                if os.path.getsize(path) == 0:
+                getattr(self, "_synth_" + eng)(ln, v, cfg, part)
+                if os.path.getsize(part) == 0:
                     raise RuntimeError("the voice service sent no audio")
-                if k:
-                    self.engine_note = f"{VOICE_LABEL.get(self._voice(ln.who, cfg), engine)} unavailable: using {eng}"
+                os.replace(part, path)
+                self._note(ln.who, f"{VOICE_LABEL.get(chosen, engine)} unavailable: using {eng}" if k else "")
                 return path
             except Exception as e:
                 try:
-                    os.remove(path)                              # never cache a failed (empty) file
+                    os.remove(part)                              # never cache a failed (empty) file
                 except OSError:
                     pass
+                if eng in ONLINE and _unreachable(e):
+                    self._rest = dict(self._rest, **{eng: time.monotonic() + VOICE_REST})
                 if k == 0:
-                    self.engine_note = f"{engine} voice failed: {type(e).__name__}: {e}"[:200]
-                    self.log(f"Voice: {self.engine_note}")
+                    self._note(ln.who, f"{engine} voice failed: {type(e).__name__}: {e}"[:200])
+                    self.log(f"Voice: {self._notes[ln.who]}")
         return None
 
     _tls = threading.local()
@@ -395,7 +439,7 @@ class BroadcastAudio(BaseAudio):
         for attempt in (0, 1):                  # the free service now and then sends nothing: one more go, so the
             comm = edge_tts.Communicate(ln.text, voice, rate=f"{rate:+d}%", pitch=f"{p:+d}Hz", volume=f"{v:+d}%")
             try:                                # line keeps its own voice instead of a stand-in's
-                loop.run_until_complete(comm.save(path))
+                loop.run_until_complete(asyncio.wait_for(comm.save(path), VOICE_TIMEOUT))
                 return
             except Exception as e:
                 if attempt or type(e).__name__ != "NoAudioReceived":
@@ -405,7 +449,7 @@ class BroadcastAudio(BaseAudio):
         if self.openai_client is None:
             raise RuntimeError("no OpenAI client")
         from .providers import tts_model
-        client = self.openai_client(cfg)
+        client = self.openai_client(cfg).with_options(timeout=VOICE_TIMEOUT, max_retries=0)
         tone = TONE_NASCAR if cfg.get("_nascar") else TONE
         instructions = (f"Voice: {tone.get(ln.who, tone[LEAD])}. Delivery right now: "
                         f"{TONE_ENERGY[max(0, min(3, ln.energy))]}. "
@@ -425,15 +469,9 @@ class BroadcastAudio(BaseAudio):
         eleven.synth(cfg, voice, ln.text, getattr(ln, "mood", ""), path)
         METER.speech("elevenlabs", len(ln.text))
 
-    def _synth_chatterbox(self, ln, voice, cfg, path):
-        from . import chatterbox
-        chatterbox.synth(cfg, voice, ln.text, path, energy=ln.energy, mood=getattr(ln, "mood", ""),
-                         rate=ROLE_RATE.get(ln.who, 0) + int(cfg.get("speech_rate", 0)),
-                         priority=getattr(self._tls, "priority", 50))
-
     def _synth_google(self, ln, voice, cfg, path):
         from gtts import gTTS
-        gTTS(text=ln.text, lang="en", tld=GOOGLE_TLD.get(voice, "co.uk")).save(path)
+        gTTS(text=ln.text, lang="en", tld=GOOGLE_TLD.get(voice, "co.uk"), timeout=VOICE_TIMEOUT).save(path)
 
     # Kokoro: a neural voice that runs on this PC (no internet once its model is downloaded, ~115 MB, first use)
     def _kokoro_paths(self):
@@ -503,9 +541,9 @@ class BroadcastAudio(BaseAudio):
                     self._kokoro_dl = True
                     threading.Thread(target=self._kokoro_download, daemon=True, name="kokoro-download").start()
             raise RuntimeError("the Kokoro voices are still downloading")
-        with self._lock:
-            if self._kokoro is None:
-                self._kokoro = Kokoro(mpath, vpath)
+        # Takes a second or two. The caller holds _kokoro_run, so it's loaded once; not under self._lock, which the
+        # window and the race loop need many times a second.
+        self._kokoro = Kokoro(mpath, vpath)
         return self._kokoro
 
     def _synth_kokoro(self, ln, voice, cfg, path):
@@ -575,9 +613,12 @@ class BroadcastAudio(BaseAudio):
             if gen != self._gen:                         # cut off before its turn: don't wait for its voice
                 fut.cancel()
                 continue
+            t0 = time.monotonic()
+            while gen == self._gen and not fut.done() and time.monotonic() - t0 < VOICE_WAIT:
+                wait_for((fut,), timeout=0.1)            # in short steps: a cut-in doesn't wait for this voice
             try:
-                path = fut.result(timeout=15)
-            except Exception:
+                path = fut.result(timeout=0)
+            except BaseException:                        # (a cancelled future's error isn't an Exception)
                 path = None
             with self._lock:
                 stale = gen != self._gen
@@ -591,6 +632,8 @@ class BroadcastAudio(BaseAudio):
                 gap = GAP_SWITCH if (prev_who and ln.who != prev_who) else GAP_SAME
                 if time.monotonic() - self.last_end < gap:
                     time.sleep(gap)
+                if gen != self._gen:                     # cut off in the pause before it: never said
+                    continue
                 self.on_line(ln, time.monotonic())
                 prev_who = ln.who
                 if self.muted or self.cfg_fn().get("tts") == "off":
@@ -599,10 +642,13 @@ class BroadcastAudio(BaseAudio):
                     import pygame
                     pygame.mixer.music.load(path)
                     pygame.mixer.music.set_volume(self._volume())
+                    if gen != self._gen:
+                        continue
                     pygame.mixer.music.play()
                     t0 = time.monotonic()
                     while pygame.mixer.music.get_busy() and time.monotonic() - t0 < 30:
                         if gen != self._gen:
+                            pygame.mixer.music.fadeout(220)     # again: interrupt()'s may have come just before play()
                             break
                         time.sleep(0.03)
                         if self.link is not None:

@@ -39,12 +39,12 @@ def _col(heading):
 
 def _pronoun(text):
     t = key(text)
-    if t.startswith(("he", "m")) and not t.startswith("her"):
+    if t.startswith(("they", "them", "non", "mx")) or t in ("n", "nb", "x", "enby"):
+        return "x"
+    if t.startswith(("he", "hi", "m")) and not t.startswith("her"):
         return "m"
     if t.startswith(("she", "her", "f", "w")):
         return "f"
-    if t.startswith("they") or t in ("n", "nb", "x"):
-        return "x"
     return None
 
 

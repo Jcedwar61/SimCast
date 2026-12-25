@@ -42,5 +42,6 @@ jobs:
           fi
           [ -z "$SINCE" ] || [[ "$SINCE" =~ ^[0-9]+(\.[0-9]+)*$ ]] || { echo "Not a version: $SINCE"; exit 1; }
           echo "Notes for $TAG${SINCE:+, everything since $SINCE}:"
-          tools/release_notes.sh "${TAG#v}" $SINCE | tee notes.md
+          tools/release_notes.sh "${TAG#v}" $SINCE > notes.md      # not through a pipe: a failure has to stop here
+          cat notes.md
           gh release edit "$TAG" --notes-file notes.md

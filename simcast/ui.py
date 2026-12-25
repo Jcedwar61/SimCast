@@ -279,6 +279,7 @@ class Btn(tk.Canvas):
         if isinstance(cnf, str):
             return self.cget(cnf)
         kw = dict(cnf or {}, **kw)
+        was = (self._text, self._style, self._kind, self._state, self._cmd)
         if "text" in kw:
             self._text = kw.pop("text")
         if "style" in kw:
@@ -292,6 +293,8 @@ class Btn(tk.Canvas):
             self._cmd = kw.pop("command")
         if kw:
             super().configure(**kw)
+        elif was == (self._text, self._style, self._kind, self._state, self._cmd):
+            return                                 # as it was: the window sets its buttons several times a second
         self._draw()
 
     config = configure
@@ -476,6 +479,12 @@ def style_ttk(root):
            selectbackground=[("readonly", P["panel2"])], selectforeground=[("readonly", P["fg"])],
            background=[("active", P["hover"]), ("readonly", P["panel2"])], bordercolor=[("focus", P["mut"])],
            arrowcolor=[("active", P["fg"])])
+    # The wheel over a closed drop-down changes its value: scrolling the settings page would change settings.
+    for ev in ("<MouseWheel>", "<Shift-MouseWheel>", "<Button-4>", "<Button-5>", "<TouchpadScroll>"):
+        try:
+            root.unbind_class("TCombobox", ev)
+        except Exception:
+            pass                                   # this Tk doesn't have the event
     root.option_add("*TCombobox*Listbox.background", P["panel2"])
     root.option_add("*TCombobox*Listbox.foreground", P["fg"])
     root.option_add("*TCombobox*Listbox.selectBackground", P["elev"])

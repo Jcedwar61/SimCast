@@ -73,6 +73,8 @@ class Recap:
                     out[-1] = (out[-1][0], title)          # the finish wins over whatever came just before
                 continue
             out.append((rel, title))
+        if offset >= CHAPTER_GAP:                              # the stream was on before the race: YouTube wants a 0:00
+            return [(0.0, "Before the race")] + [(t + offset, title) for t, title in out]
         return [(t + offset if i else 0.0, title) for i, (t, title) in enumerate(out)]
 
     def highlights(self, offset=0.0):

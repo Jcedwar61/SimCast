@@ -47,7 +47,7 @@ _OVAL_NAMES = re.compile(
     r"evergreen|toledo|mobile intl|nazareth|\bisms?\b", re.I)
 # ... but not their road courses
 _ROAD = re.compile(r"road|roval|\bgp\b|grand ?prix|infield|rallycross|\brx\b|drift|24 ?h|sports ?car|rolex|"
-                   r"\bcircuit\b|\bglen\b|chicago street|\bstreet\b", re.I)
+                   r"\bcircuit\b|\bglen\b|\bfuji\b|chicago street|\bstreet\b", re.I)
 
 
 def _words(name):
@@ -82,8 +82,9 @@ def detect(frame, setting="auto") -> bool:
         return True
     if setting == "off" or frame is None:
         return False
-    if is_oval(getattr(frame, "track", ""), getattr(frame, "track_type", None) or ""):
-        return True
+    if getattr(frame, "game", "") != "LMU" and \
+            is_oval(getattr(frame, "track", ""), getattr(frame, "track_type", None) or ""):
+        return True                                # (Le Mans Ultimate runs road courses only, Indianapolis too)
     if is_stock_car(getattr(frame, "car", "")):
         return True
     cars = [e.get("car") or "" for e in (getattr(frame, "field", None) or [])]
@@ -134,6 +135,7 @@ class NascarTracker(RaceTracker):
 
     def reset(self, session=None, track=None):
         super().reset(session, track)
+        self._stages_set = False
         self._nascar_state()
 
     @classmethod
@@ -157,10 +159,6 @@ class NascarTracker(RaceTracker):
         self.stage = 1                              # the stage being run now
         self.stage_winners: list = []               # car id per stage completed
         self._stage_told = set()
-        self._caution_lap = None
-
-    def stage_count(self):
-        return len(self.stage_ends) + 1 if self.stage_ends else 0
 
     def most_led(self):
         if not self.laps_led:
@@ -178,6 +176,10 @@ class NascarTracker(RaceTracker):
         if leader is None or self.finished or self.leader_laps <= before:
             return
         n = self.leader_laps
+        if before == 0 and n > 1:                   # joined part-way: the stages already run are behind us
+            self._stage_told |= {i + 1 for i, end in enumerate(self.stage_ends) if end <= n}
+            self.stage = sum(end <= n for end in self.stage_ends) + 1
+            return
         self.laps_led[leader.id] = self.laps_led.get(leader.id, 0) + 1
         if leader.id not in self.leaders:
             self.leaders.append(leader.id)
@@ -201,7 +203,6 @@ class NascarTracker(RaceTracker):
         super()._flags(f, now, ev)
         if self.flag and not was:
             self.cautions += 1
-            self._caution_lap = self.leader_laps
             ld = self.leader()
             lucky = None
             for cid in self.order:
@@ -253,14 +254,15 @@ def ev_intro(w, e, now):
         return None
     track = tr.track or "the speedway"
     event = persona.the_race(w.cfg)
-    cars = num_words(len(tr.cars))
+    cars = plural(len(tr.cars), "car")
+    length = w._race_length()
     out = [Line(LEAD, w.pick("nas_intro", [
-        f"Hello everybody, and welcome to {event or 'stock car racing'} at {track}! {cars.capitalize()} cars, "
-        f"{w._race_length()}, and it's almost time to go racing.",
-        f"Good afternoon, and welcome to {event + ' at ' + track if event else track}. {cars.capitalize()} cars "
-        f"are on pit road, {w._race_length()} ahead of us.",
+        f"Hello everybody, and welcome to {event or 'stock car racing'} at {track}! {cars.capitalize()}, "
+        f"{length + ', ' if length else ''}and it's almost time to go racing.",
+        f"Good afternoon, and welcome to {event + ' at ' + track if event else track}. {cars.capitalize()} "
+        f"{'is' if len(tr.cars) == 1 else 'are'} on pit road{', ' + length + ' ahead of us' if length else ''}.",
         f"It's a beautiful day for racing here at {track}" + (f", and welcome to {event}. " if event else ". ") +
-        f"{cars.capitalize()} cars, {w._race_length()} to go.",
+        f"{cars.capitalize()}{', ' + length + ' to go' if length else ''}.",
     ]), 1)]
     pole = tr.at(1)
     bits = []
@@ -347,7 +349,7 @@ def ev_green(w, e, now):
     out = [Line(LEAD, w.pick("nas_green", [
         "Green flag! Here's the restart!",
         "And they're back to green! Restart!",
-        "The leader picks the lane, and we're green!",
+        "The leader has control of the restart, and we're green!",
     ]), 3)]
     if p1 and p2:
         out.append(Line(ANALYST, w.pick("nas_green_a", [
@@ -365,7 +367,8 @@ def ev_free_pass(w, e, now):
     a = e.cars[0]
     return [Line(LEAD, w.pick("nas_lucky", [
         f"The free pass goes to {w.n(a, now)}. The lucky dog gets a lap back.",
-        f"And {w.n(a, now)} is the lucky dog. Back on the lead lap at the restart.",
+        f"And {w.n(a, now)} is the lucky dog. " + ("Back on the lead lap at the restart."
+                                                   if (e.data.get("down") or 1) <= 1 else "One lap back."),
     ]), 1)]
 
 
@@ -469,12 +472,16 @@ def _speed_ms(tr):
     return 50.0
 
 
+def car_lengths(tr, s):
+    return s * _speed_ms(tr) / CAR_LENGTH_M
+
+
 def gap_say(tr, s):
     """A gap the NASCAR way: inside a second it's car lengths ('a car length', 'four car lengths'), beyond that
     seconds ('a second and a half')."""
     if s is None or s >= 0.95:
         return _gap_words(s)
-    lengths = s * _speed_ms(tr) / CAR_LENGTH_M
+    lengths = car_lengths(tr, s)
     if lengths < 0.35:
         return "inches"
     if lengths < 0.75:
@@ -662,8 +669,7 @@ def ev_battle(w, e, now):
         f"Here comes {bn}! Right on the back bumper of {an}, and that's for {what}.",
         f"{bn} has run down {an} for {what}. {gap.capitalize()} back and looking for a lane.",
         f"Good battle for {what}: {an} out front, {bn} looking high, looking low.",
-        f"{bn} is all over {an} for {what}, {gap} between them." if (e.data.get("gap") or 9) * _speed_ms(w.tr)
-        / CAR_LENGTH_M <= 3 else f"{bn} is {gap} back of {an} for {what}, and coming.",
+        f"{bn} is all over {an} for {what}, {gap} between them." if car_lengths(w.tr, e.data.get("gap") or 9) <= 3 else f"{bn} is {gap} back of {an} for {what}, and coming.",
     ], [
         f"{bn} is taking the air off {an}'s spoiler. That makes {an} loose getting in.",
         f"Dirty air is the problem for {bn}. Get that close and the front end just washes out.",
@@ -823,7 +829,9 @@ def ev_stopped(w, e, now):
 def ev_recovered(w, e, now):
     a = e.cars[0]
     pos = e.data.get("pos", 0)
-    return [Line(LEAD, w.pick("nas_rec", [f"{w.n(a, now)} gets it refired and going again, down to {place(pos)}.",
+    was = e.data.get("was") or 0
+    down = f", down to {place(pos)}" if was and pos > was else f", still {place(pos)}" if pos == was else ""
+    return [Line(LEAD, w.pick("nas_rec", [f"{w.n(a, now)} gets it refired and going again{down}.",
                                            f"{w.n(a, now)} is rolling again, now {place(pos)}."]), 1),
             Line(ANALYST, w.pick("nas_rec_a", [
                 "At least they're going. Get it to pit road and let the crew look it over.",
@@ -1124,7 +1132,7 @@ def _lead_lap(w, now):
     on = [c for c in racing if not c.laps_down]
     if len(racing) < 6 or len(on) == len(racing):
         return []
-    return [Line(LEAD, f"Only {num_words(len(on))} cars left on the lead lap.", 1),
+    return [Line(LEAD, f"Only {plural(len(on), 'car')} left on the lead lap.", 1),
             Line(ANALYST, w.pick("nas_ll2_a", [
                 "That free pass is going to be big for somebody when the next caution comes.",
                 "Lapped traffic is going to start to play a role up front.",
@@ -1173,7 +1181,7 @@ def _check_in(w, now):
     p = tr.pos_of(me.id)
     ahead = tr.at(p - 1) if p > 1 else None
     out = [Line(LEAD, w.pick("nas_ci", [f"Let's check in on {nn(w, me.id, now)}, running {place(p)}.",
-                                         f"{w.n(me.id, now)} is up to {place(p)}." if p <= 10 else
+                                         f"{w.n(me.id, now)} is up to {place(p)}." if me.grid and p < me.grid else
                                          f"{w.n(me.id, now)} running {place(p)} right now."]), 1)]
     if ahead and me.interval is not None:
         out.append(Line(ANALYST, w.pick("nas_ci_a", [
@@ -1313,8 +1321,10 @@ def _match_case(src, new):
     return new
 
 
-def vocab(text: str) -> str:
-    """The booth's words as an American oval broadcast says them."""
+def vocab(text: str, keep=None) -> str:
+    """The booth's words as an American oval broadcast says them. keep: a name to leave alone (the track's own)."""
+    if keep and keep in text:
+        return keep.join(vocab(part) for part in text.split(keep))
     for rx, rep in _VOCAB:
         text = rx.sub(lambda m: _match_case(m.group(0), rep(m) if callable(rep) else rep), text)
     return text

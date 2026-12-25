@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shutil
 import socket
 import struct
 import threading
@@ -32,13 +33,24 @@ def config_path(documents):
     return os.path.join(documents, "Assetto Corsa Competizione", "Config", "broadcasting.json")
 
 
+def _load_config(path):
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in raw[:8] else raw.decode("utf-8")
+    d = json.loads(text.strip("\ufeff"))
+    return d if isinstance(d, dict) else {}
+
+
+def _port_key(d):
+    """ACC's own spelling of the port setting is "updListenerPort"; a file with the right one is read as well."""
+    return "udpListenerPort" if "udpListenerPort" in d and not d.get("updListenerPort") else "updListenerPort"
+
+
 def read_config(documents):
     """(port, password) from ACC's broadcasting.json, or (9000, 'asd') when it can't be read."""
     try:
-        raw = open(config_path(documents), "rb").read()
-        text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in raw[:8] else raw.decode("utf-8")
-        d = json.loads(text.strip("﻿"))
-        return int(d.get("updListenerPort") or 0), str(d.get("connectionPassword") or "")
+        d = _load_config(config_path(documents))
+        return int(d.get(_port_key(d)) or 0), str(d.get("connectionPassword") or "")
     except Exception:
         return 9000, "asd"
 
@@ -50,13 +62,18 @@ def ensure_config(documents, log=print):
     if port > 0 or not os.path.isdir(os.path.dirname(path)):
         return False
     try:
+        d = {"updListenerPort": 0, "connectionPassword": "", "commandPassword": ""}
         if os.path.exists(path):
-            os.replace(path, path + ".simcast-backup")
+            d.update(_load_config(path))             # everything else in it stays as it is
+            if not os.path.exists(path + ".simcast-backup"):
+                shutil.copyfile(path, path + ".simcast-backup")
         # ACC listens on every network the PC is on, so not its well-known default password: a random one, which
         # SimCast reads back from this file like any other (a password already there is kept)
-        d = {"updListenerPort": 9000, "connectionPassword": pw or secrets.token_urlsafe(12), "commandPassword": ""}
-        with open(path, "wb") as fh:
+        d[_port_key(d)] = 9000
+        d["connectionPassword"] = pw or secrets.token_urlsafe(12)
+        with open(path + ".simcast-tmp", "wb") as fh:
             fh.write(json.dumps(d, indent=2).encode("utf-16"))
+        os.replace(path + ".simcast-tmp", path)
         log("ACC: switched on its broadcasting port (9000). Restart ACC once so it picks it up.")
         return True
     except Exception as e:
@@ -103,11 +120,11 @@ class ACCBroadcast:
         self.log = log
         self.sock = None
         self.conn_id = None
-        self.connected_at = None
         self.last_rx = 0.0
         self.cars: dict = {}           # car index -> entry dict
         self.state: dict = {}          # car index -> realtime dict
         self.session = {}
+        self._asked_t = -1e9           # when the entry list was last asked for
         self.track = {}
         self._events = []
         self._lock = threading.Lock()
@@ -185,7 +202,7 @@ class ACCBroadcast:
             cid, ok, _ro = b.take("iBB")
             err = b.string()
             if ok:
-                self.conn_id, self.connected_at = cid, time.monotonic()
+                self.conn_id = cid
                 self.log("ACC: connected to the broadcasting API")
                 self._request(REQUEST_ENTRY_LIST)
                 self._request(REQUEST_TRACK_DATA)
@@ -204,13 +221,18 @@ class ACCBroadcast:
                                 "end": send / 1000.0, "focused": focused, "rain": rain / 10.0,
                                 "best_ms": best["ms"] if best["ms"] > 0 and best["ms"] < 2 ** 31 - 1 else None}
         elif kind == IN_CAR:
-            idx, _drv, _ndrv, _gear, _x, _y, _yaw, loc, kmh, pos, _cup, _tpos, spline, laps, _delta = \
+            idx, drv, _ndrv, _gear, _x, _y, _yaw, loc, kmh, pos, _cup, _tpos, spline, laps, _delta = \
                 b.take("HHBBfffBHHHHfHi")
             best, last, _ = b.lap(), b.lap(), b.lap()
             with self._lock:
                 self.state[idx] = {"loc": loc, "kmh": kmh, "pos": pos, "spline": spline, "laps": laps,
                                    "best": best["ms"], "last": last["ms"], "t": time.monotonic()}
-                if idx not in self.cars:
+                car = self.cars.get(idx)
+                if car and drv < len(car["drivers"]):              # a driver swap: ACC sends no new entry for it
+                    car["name"] = car["drivers"][drv]
+                now = time.monotonic()
+                if idx not in self.cars and now - self._asked_t > 1.0:     # the answer has the whole grid
+                    self._asked_t = now
                     self._request(REQUEST_ENTRY_LIST)
         elif kind == IN_ENTRY_LIST:
             _cid, n = b.take("iH")
@@ -230,7 +252,8 @@ class ACCBroadcast:
                 drivers.append(f"{first} {last}".strip() or short)
             name = drivers[cur_drv] if 0 <= cur_drv < len(drivers) else (drivers[0] if drivers else f"Car {number}")
             with self._lock:
-                self.cars[idx] = {"name": name, "number": number, "team": team, "model": model, "cup": cup}
+                self.cars[idx] = {"name": name, "number": number, "team": team, "model": model, "cup": cup,
+                                  "drivers": drivers}
         elif kind == IN_TRACK:
             b.take("i")                                   # connection id
             name = b.string()

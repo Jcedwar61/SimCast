@@ -10,16 +10,18 @@ import re
 import threading
 import time
 
+# Groq and OpenRouter: only their free models are used. Gemini: its paid rate (nothing on its free tier).
 # $ per 1M tokens (input, output) / per 1M characters. Rough; edit in Settings > AI.
 # anthropic: Claude Opus 5.5 (Sonnet 5.5 is 2/10, Haiku 5.5 0.1/0.5).
-DEFAULT_RATES = "openai 2/8, gemini 0.3/2.5, deepseek 0.3/1.2, anthropic 4/20, openai-voice 15, elevenlabs 40"
+DEFAULT_RATES = "openai 2/8, gemini 0.3/2.5, deepseek 0.3/1.2, anthropic 4/20, groq 0/0, openrouter 0/0, \
+openai-voice 15, elevenlabs 40"
 
 
 def parse_rates(text):
     """'openai 2/8, deepseek 0.3/1.2, elevenlabs 40' -> {'openai': (2.0, 8.0), ..., 'elevenlabs': (40.0,)}."""
     out = {}
     for part in re.split(r"[,;\n]", str(text or "")):
-        m = re.match(r"\s*([a-z0-9\-]+)\s+([\d.]+)(?:\s*/\s*([\d.]+))?\s*$", part.strip().lower())
+        m = re.match(r"\s*([a-z0-9\-]+)\s+(\d+\.?\d*|\.\d+)(?:\s*/\s*(\d+\.?\d*|\.\d+))?\s*$", part.strip().lower())
         if m:
             vals = tuple(float(x) for x in m.groups()[1:] if x is not None)
             out[m.group(1)] = vals
@@ -77,6 +79,7 @@ class Meter:
             return "Nothing paid for has been used yet."
         bits = []
         names = {"openai": "OpenAI", "gemini": "Gemini", "deepseek": "DeepSeek", "anthropic": "Claude",
+                 "groq": "Groq (free)", "openrouter": "OpenRouter (free)",
                  "openai-voice": "OpenAI voices",
                  "elevenlabs": "ElevenLabs"}
         for k, (a, b) in sorted(race.items()):
@@ -84,6 +87,8 @@ class Meter:
                         else f"{names.get(k, k)} {a / 1000:.1f}k tokens in, {b / 1000:.1f}k out")
         c = self.cost(race, rates_text)
         out = f"This race so far: about ${c:.2f}" + (f" ({'; '.join(bits)})." if bits else ".")
+        if race.get("gemini"):
+            out += " Gemini is counted at its paid rate; on its free tier it costs nothing."
         mins = ((now or time.monotonic()) - t0) / 60.0
         if c > 0 and mins >= 3:
             out += f" At this rate, a 30-minute race is about ${c / mins * 30:.2f}."

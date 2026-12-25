@@ -64,6 +64,11 @@ def fetch_voices(cfg, log=None):
         accent = (lab.get("accent") or "").title()
         out.append((f"{name}{f' ({accent})' if accent else ''} - ElevenLabs (your key)", f"eleven:{vid}"))
     out.sort()
+    seen = {}
+    for i, (label, vid) in enumerate(out):               # two of the same name: Settings tells them apart by label
+        n = seen[label] = seen.get(label, 0) + 1
+        if n > 1:
+            out[i] = (f"{label} {n}", vid)
     with _lock:
         _voices[key[-8:]] = out
     if log:
@@ -81,7 +86,18 @@ def fetch_in_background(cfg, log=None):
         threading.Thread(target=fetch_voices, args=(cfg, log), daemon=True, name="eleven-voices").start()
 
 
-def synth(cfg, voice_id, text, mood, path, timeout=20.0):
+def _model_refused(e):
+    """Is it the model this account can't use (not a voice that's gone, or a line it won't say)?"""
+    if e.code not in (400, 403, 404, 422):
+        return False
+    try:
+        said = e.read().decode("utf-8", "replace").lower()
+    except Exception:
+        said = ""
+    return "voice" not in said or "model" in said
+
+
+def synth(cfg, voice_id, text, mood, path, timeout=8.0):
     """Speak one line to an mp3 file, with the mood as an emotion cue where the model takes one."""
     key = key_of(cfg)
     if not key:
@@ -93,7 +109,8 @@ def synth(cfg, voice_id, text, mood, path, timeout=20.0):
             continue
         c = cue(mood) if model in CUE_MODELS else ""
         body = {"text": f"{c} {text}".strip(), "model_id": model,
-                "voice_settings": {"stability": stab, "similarity_boost": 0.75, "style": style,
+                "voice_settings": {"stability": round(stab * 2) / 2 if model == "eleven_v3" else stab,   # (v3: 0, 0.5 or 1)
+                                   "similarity_boost": 0.75, "style": style,
                                    "use_speaker_boost": True}}
         try:
             with _req(f"{API}/text-to-speech/{voice_id}?output_format=mp3_44100_128", key, body, timeout) as resp, \
@@ -106,7 +123,7 @@ def synth(cfg, voice_id, text, mood, path, timeout=20.0):
             return
         except urllib.error.HTTPError as e:
             last = e
-            if e.code in (400, 403, 404, 422) and model != MODELS[-1]:
+            if model != MODELS[-1] and _model_refused(e):
                 _refused.add((key[-8:], model))           # this account can't use it: don't ask again
                 continue
             raise

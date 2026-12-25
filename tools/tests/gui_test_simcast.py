@@ -12,6 +12,7 @@ from _common import REPO, check, done
 
 os.environ["APPDATA"] = tempfile.mkdtemp(prefix="simcast-gui-test-")
 sys.path.insert(0, REPO)
+from simcast import gui                       # noqa: E402
 from simcast.app import DEFAULTS, SimCast   # noqa: E402
 from simcast.gui import SimCastWindow       # noqa: E402
 from simcast import update as _update       # noqa: E402
@@ -231,6 +232,24 @@ cap = win.captions
 check(cap is not None and cap.win.winfo_ismapped() and cap.text.cget("text"), "captions window shows the booth's line")
 win.toggle_captions(False)
 check(win.captions is None, "captions window closes")
+cast.cfg["captions_pos"] = [9000, 7000]                        # it was on a monitor that isn't there any more
+win.toggle_captions(True)
+win.root.update()
+_c = win.captions.win
+check(0 <= _c.winfo_x() <= _c.winfo_screenwidth() - 200 and 0 <= _c.winfo_y() <= _c.winfo_screenheight() - 50,
+      f"captions window comes back onto the screen ({_c.winfo_x()}, {_c.winfo_y()})")
+win.toggle_captions(False)
+check(gui._lap(119.9997) == "2:00.000" and gui._lap(59.5) == "59.500", "lap times are rounded before they're split")
+
+# "Not now" while an update downloads, then after all
+win._show_update({"tag": "v9", "version": "9", "url": "", "installer_url": "x", "sha256": "y"})
+win._updating = True
+win._skip_update()
+win._show_update(win.update_info)
+win._install_update()
+check(not win._update_cancelled and "Downloading" in win.update_msg.cget("text"), "update: changing your mind while it downloads")
+win._updating = False
+win._skip_update()
 
 win.toggle_air()
 check(not cast.director.on_air, "off air button")
