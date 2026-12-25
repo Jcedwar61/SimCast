@@ -210,6 +210,7 @@ class RallyTracker(RaceTracker):
         self._damage = None
         self.run_top = 0.0
         self.runs_seen = None
+        self._prev = None                                # (stage time, how far) in the last frame of this run
 
     def update(self, f, now):
         if not f:
@@ -218,6 +219,8 @@ class RallyTracker(RaceTracker):
         key = f"{f.game}|{f.track}|{f.car}"
         self.frame = f
         if key != self.key:
+            if self.key is not None and self.on_new_session is not None:
+                self.on_new_session(now)
             self.reset()
             self.key, self.track, self.game, self.session = key, f.track, f.game, "rally"
             self.track_len = f.track_len or self.track_len
@@ -233,7 +236,11 @@ class RallyTracker(RaceTracker):
             self.runs_seen = f.laps_done
         c = self.cars["me"]
         c.speed, c.pct, c.laps = f.speed, f.pct, f.laps_done
-        if f.restart and self.running:
+        # AC Rally doesn't say so: its clock goes back with no run finished. (Near the end that's a finish it hasn't
+        # counted yet.)
+        again = self._prev is not None and f.laps_done == self.runs_seen and f.cur_time < self._prev[0] - 1.0 and \
+            self._prev[1] < 0.95
+        if (f.restart or again) and self.running:
             self._run_reset()
             self.runs_seen = f.laps_done
             ev.append(Event("stage_restart", now, 40, ("me",), {}, ttl=10, key=f"rs{int(now)}"))
@@ -251,6 +258,7 @@ class RallyTracker(RaceTracker):
                 best = (self.store.get(key) or {}).get("best")
                 ev.append(Event("stage_start", now, 95, ("me",), {"best": best}, ttl=6, key=f"ss{int(now)}"))
             return ev
+        self._prev = (f.cur_time, f.pct)
         i = int(f.pct * PROFILE_STEPS)
         if 0 <= i <= PROFILE_STEPS and self.profile[i] is None:
             self.profile[i] = f.cur_time

@@ -221,12 +221,15 @@ class ACCBroadcast:
                                 "end": send / 1000.0, "focused": focused, "rain": rain / 10.0,
                                 "best_ms": best["ms"] if best["ms"] > 0 and best["ms"] < 2 ** 31 - 1 else None}
         elif kind == IN_CAR:
-            idx, _drv, _ndrv, _gear, _x, _y, _yaw, loc, kmh, pos, _cup, _tpos, spline, laps, _delta = \
+            idx, drv, _ndrv, _gear, _x, _y, _yaw, loc, kmh, pos, _cup, _tpos, spline, laps, _delta = \
                 b.take("HHBBfffBHHHHfHi")
             best, last, _ = b.lap(), b.lap(), b.lap()
             with self._lock:
                 self.state[idx] = {"loc": loc, "kmh": kmh, "pos": pos, "spline": spline, "laps": laps,
                                    "best": best["ms"], "last": last["ms"], "t": time.monotonic()}
+                car = self.cars.get(idx)
+                if car and drv < len(car["drivers"]):              # a driver swap: ACC sends no new entry for it
+                    car["name"] = car["drivers"][drv]
                 now = time.monotonic()
                 if idx not in self.cars and now - self._asked_t > 1.0:     # the answer has the whole grid
                     self._asked_t = now
@@ -249,7 +252,8 @@ class ACCBroadcast:
                 drivers.append(f"{first} {last}".strip() or short)
             name = drivers[cur_drv] if 0 <= cur_drv < len(drivers) else (drivers[0] if drivers else f"Car {number}")
             with self._lock:
-                self.cars[idx] = {"name": name, "number": number, "team": team, "model": model, "cup": cup}
+                self.cars[idx] = {"name": name, "number": number, "team": team, "model": model, "cup": cup,
+                                  "drivers": drivers}
         elif kind == IN_TRACK:
             b.take("i")                                   # connection id
             name = b.string()

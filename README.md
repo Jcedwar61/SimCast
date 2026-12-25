@@ -39,6 +39,9 @@ each other: while SimCoach's coach or crew speaks, the booth drops under them an
 * **Formation laps, safety cars and photo finishes are called properly:** a formation lap isn't the start, nobody is
   "fighting" or setting fastest laps behind the safety car, a pass on the line decides the winner, laps the sim doesn't
   count aren't best laps, and the booth stays on air until the podium and your car are home.
+* **Pausing works in every sim:** F1, Forza, EA WRC and DiRT Rally 2.0 send nothing while they're paused, and SimCast
+  took that for the end: the race started again, or a rally stage never got its finish. Now it carries on (with the game
+  on the same PC). And while a game is paused or closed, the booth waits instead of talking on.
 * **Less repetition:** in a quiet race the booth no longer says the same line about your car over and over.
 * **A slow or dead voice service doesn't hold up the booth:** a stand-in says the line within seconds, and a big
   moment cuts in at once even while another line's voice is still being made. An AI service that stalls is passed over
@@ -46,6 +49,8 @@ each other: while SimCoach's coach or crew speaks, the booth drops under them an
 * **Your settings are safer:** a settings file SimCast can't read is kept (as *config.json.bad*) instead of being
   written over, scrolling the settings page no longer changes the drop-downs, a changed F1 or Forza port works
   without a restart, and SimCast closes fully when you close it.
+* A driver swap in ACC changes the name on air, a stage restarted in AC Rally starts over, and the captions window
+  comes back onto the screen when its monitor is gone.
 * Real races from Historic Roster: files from its earlier versions are read again.
 * **Chatterbox voices are gone.** A commentator who had one goes back to the default voice.
 

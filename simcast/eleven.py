@@ -64,6 +64,11 @@ def fetch_voices(cfg, log=None):
         accent = (lab.get("accent") or "").title()
         out.append((f"{name}{f' ({accent})' if accent else ''} - ElevenLabs (your key)", f"eleven:{vid}"))
     out.sort()
+    seen = {}
+    for i, (label, vid) in enumerate(out):               # two of the same name: Settings tells them apart by label
+        n = seen[label] = seen.get(label, 0) + 1
+        if n > 1:
+            out[i] = (f"{label} {n}", vid)
     with _lock:
         _voices[key[-8:]] = out
     if log:

@@ -25,6 +25,7 @@ run "test_simhub" "$PY" test_simhub.py
 run "test_free_ai" "$PY" test_free_ai.py
 run "test_regressions" "$PY" test_regressions.py
 run "test_races" "$PY" test_races.py
+run "test_pauses" "$PY" test_pauses.py
 run "release notes" bash -c "v=\$(sed -n 's/^APP_VERSION = \"\(.*\)\"\$/\1/p' '$REPO/simcast/app.py'); '$REPO/tools/release_notes.sh' \"\$v\" | grep -q ."
 if [ "$GUI" = 1 ]; then
   if command -v xvfb-run >/dev/null && [ -z "${DISPLAY:-}" ]; then run "gui_test_simcast" xvfb-run -a -s "-screen 0 1400x950x24" "$PY" gui_test_simcast.py

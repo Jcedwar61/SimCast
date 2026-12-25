@@ -99,8 +99,19 @@ def _gap_text(s, i, session):
     return ""
 
 
+def on_desktop(w, x, y, width, height):
+    """A saved window position moved, if need be, to where it can be seen: over all the monitors, not just the main
+    one."""
+    if sys.platform == "win32":
+        import ctypes
+        dx, dy, dw, dh = (ctypes.windll.user32.GetSystemMetrics(n) for n in (76, 77, 78, 79))
+    else:
+        dx, dy, dw, dh = w.winfo_vrootx(), w.winfo_vrooty(), w.winfo_vrootwidth(), w.winfo_vrootheight()
+    return max(dx, min(x, dx + dw - width)), max(dy, min(y, dy + dh - height))
+
+
 def _lap(t):
-    m, sec = divmod(t, 60)
+    m, sec = divmod(round(t, 3), 60)
     return f"{int(m)}:{sec:06.3f}" if m else f"{sec:.3f}"
 
 
@@ -644,7 +655,12 @@ class SimCastWindow:
 
     def _install_update(self):
         info = self.update_info
-        if not info or self._updating:
+        if not info:
+            return
+        if self._updating:                               # "Not now", then after all: it's still downloading
+            self._update_cancelled = False
+            self.update_btn.configure(state="disabled")
+            self.update_msg.configure(text="Downloading…")
             return
         self._updating, self._update_cancelled = True, False
         self.update_btn.configure(state="disabled")
@@ -671,6 +687,7 @@ class SimCastWindow:
             return
         if p == "run":
             self.update_msg.configure(text="Setup started: it closes SimCast and updates it. Your settings are kept.")
+            self.update_btn.configure(state="normal")            # (for when Setup is cancelled)
         elif isinstance(p, str):
             self.update_msg.configure(text="The update couldn't be downloaded. Use What's new to get it from GitHub.",
                                       fg=P["rose"])
@@ -767,6 +784,7 @@ class Captions:
         sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
         self.width = px(900)
         x, y = (pos if isinstance(pos, list) and len(pos) == 2 else (sw // 2 - self.width // 2, sh - px(220)))
+        x, y = on_desktop(w, int(x), int(y), self.width, px(110))      # its monitor may be gone
         self.home_y = int(y)                       # where the user put it; long lines may lift it
         w.geometry(f"{self.width}x{px(110)}+{int(x)}+{int(y)}")
         self.bar = tk.Frame(w, bg=P["amber"], width=px(4))            # the speaker's colour down the left edge
@@ -841,6 +859,7 @@ class SettingsWindow:
         cfg = dict(cast.cfg)                       # as saved: config() swaps in the NASCAR race's voices
         self.win = w = tk.Toplevel(app.root)
         w.title("SimCast settings")
+        w.bind("<Destroy>", lambda e: e.widget is w and getattr(app, "hotkeys", None) and app.hotkeys.forget())
         w.configure(bg=P["panel"])
         w.transient(app.root)
         w.resizable(False, False)

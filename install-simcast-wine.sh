@@ -54,7 +54,7 @@ steam_libraries() {
     [ -d "$r/steamapps" ] || continue
     echo "$r"
     vdf="$r/steamapps/libraryfolders.vdf"
-    [ -f "$vdf" ] && grep -oP '"path"\s*"\K[^"]+' "$vdf"
+    [ -f "$vdf" ] && grep -oP '"path"\s*"\K[^"]+' "$vdf" || true      # (a very old one lists no paths)
   done | awk '!seen[$0]++'
 }
 

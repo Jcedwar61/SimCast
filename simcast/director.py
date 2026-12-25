@@ -24,6 +24,7 @@ FOCUS_BOOST = {"field": 0, "balanced": 10, "me": 22}
 CUT_IN = 85                  # events this big may interrupt ...
 CUT_MARGIN = 20              # ... something at least this much smaller
 REACT_MIN = 60               # the AI analyst reacts to events at least this big
+NO_DATA_S = 4.0            # this long without a frame from the sim: it's paused or closed, and the booth waits
 FOLLOWUP_TTL = 12.0
 FILLER_TTL = 45.0
 AI_WAIT = 6.0                # a quiet spell waits this long for the AI booth's conversation before a stock line
@@ -51,6 +52,7 @@ class Director:
         self._wrap_asked = None
         self.winner_t = None
         self.on_air = True
+        self.data_t = None                               # when the sim last sent something
         self.convo_left, self.convo_t, self.convo_n = 0, -1e9, 0   # an AI conversation still running
         self._filler_asked = -1e9
         self.load = DriverLoad()                             # driver mode: is the driver busy right now?
@@ -339,6 +341,8 @@ class Director:
             if self.wrapped and self.audio.idle_for(now) > 2.0:     # the sign-off has been said, not just queued
                 self.finish_recap(demo=not self.recording)
             return
+        if self._no_data(now):
+            return                                           # paused or closed: nothing to talk over
         if idle >= quiet_s * 0.6:
             self._prefetch_filler(now)
         mid_story = self.writer.active and idle < 6.0    # between the beats of a running conversation
@@ -532,9 +536,12 @@ class Director:
         if self._ask(task, 20, now, filler=True, answer=opener, max_tokens=520):
             self._filler_asked = now
 
+    def _no_data(self, now):
+        return self.data_t is not None and now - self.data_t > NO_DATA_S
+
     def _still_racing(self, now):
         """Are the podium places or the viewer still on their way to the flag? (Not waited for longer than a lap.)"""
-        if self.winner_t is None or now - self.winner_t > 90 or getattr(self.tr, "solo", False):
+        if self.winner_t is None or now - self.winner_t > 90 or self._no_data(now) or getattr(self.tr, "solo", False):
             return False
         cars = [self.tr.at(p) for p in (1, 2, 3)] + [self.tr.player()]
         return any(c is not None and not (c.finished or c.gone or c.stopped or c.in_pit or c.status in ("dnf", "dsq"))

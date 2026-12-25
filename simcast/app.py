@@ -414,7 +414,7 @@ class SimCast:
             return
         with self.lock:
             self._pick_mode(frame)
-        self.last_frame_t = now
+        self.last_frame_t = self.director.data_t = now
         with self.lock:
             try:
                 ev = self.tracker.update(frame, now)
@@ -569,7 +569,8 @@ class SimCast:
                         next_check = now + 2.0
                         if self.readers is None:
                             self.readers = sims.available_readers(self.cfg, log=self.log)
-                        active = next((r for r in self.readers if self._safe(r.connected)), None)
+                        up = [r for r in self.readers if self._safe(r.connected)]
+                        active = next((r for r in up if not self._silent(r)), up[0] if up else None)
                         if active is None:
                             self.source = None
                             other = self._safe(sims.unsupported_sim)
@@ -588,7 +589,17 @@ class SimCast:
                                 self.tracker.reset()
                                 self.director.reset()
                     if active is not None:
-                        if not self._safe(active.connected):
+                        quiet = self._silent(active)
+                        other = None
+                        if quiet and now >= next_check:      # paused, or left in its menus for another sim?
+                            next_check = now + 2.0
+                            other = next((r for r in self.readers if r is not active and self._safe(r.connected)
+                                          and not self._silent(r)), None)
+                        if other is not None:
+                            self.log(f"{active.name} is idle; {other.name} is running")
+                            lost = (None, -1e9)
+                            active, self.source, next_check = None, None, 0.0
+                        elif not self._safe(active.connected):
                             self.log(f"{active.name} closed")
                             lost = (None, -1e9)          # the sim closed or left the session: a new race next
                             active, self.source, self.status = None, None, "Waiting for a sim..."
@@ -598,6 +609,8 @@ class SimCast:
                                 self.status = f"Live: {fr.game}  ·  {self.MODE_LABEL[self.mode]}"
                                 if fr.game == "AC" and not fr.field:
                                     self.status += "  ·  no CrewChiefEx: your car only"
+                            elif quiet:
+                                self.status = f"{active.name}: paused or in the menus"
                             self.feed(fr, now)
                 self.tick(now)
             except Exception as e:
@@ -631,6 +644,9 @@ class SimCast:
         for r in self.readers or ():
             self._safe(r.close)
         self.readers = None
+
+    def _silent(self, reader):
+        return self._safe(getattr(reader, "silent", bool))
 
     @staticmethod
     def _safe(fn):

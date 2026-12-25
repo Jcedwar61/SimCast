@@ -1280,6 +1280,7 @@ hk.step()
 check(fired == ["skip", "me"], f"hotkeys: a wheel button and a key fire their actions once per press ({fired})")
 got = []
 hk.learn(got.append)
+hk.step()                                                     # (what's down already isn't the answer)
 pad.down = {"key:F9", "joy:Wheel#0", "joy:Wheel#5"}
 hk.step()
 check(got == ["joy:Wheel#5"] and fired == ["skip", "me"], "hotkeys: Set takes the next button pressed, and does nothing else")

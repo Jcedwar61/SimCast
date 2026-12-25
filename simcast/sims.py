@@ -1317,6 +1317,8 @@ class AMS2Reader(Reader):
         race_st = _U_I(b, 16)[0]
         fr.session = {1: "practice", 2: "practice", 3: "qualifying", 4: "race", 5: "race",
                       6: "practice"}.get(ses_raw)
+        if fr.session == "race" and race_st in (1, 2):         # 1: not started (grid, formation lap), 2: racing
+            fr.formation = race_st == 1
         n = max(0, min(64, _i(b, 24)))
         fr.position, fr.cars = _U_I(b, pb + 84)[0], n
         laps = _U_I(b, 6572)[0]
@@ -1437,6 +1439,9 @@ class R3EReader(Reader):
                    temps if any(t > 1 for t in temps) else None, _f(b, 1400) * 60 / (2 * math.pi), wk,
                    press if any(x > 5 for x in press) else None, lap_invalid=_i(b, 1032) == 0)
         fr.session = {0: "practice", 1: "qualifying", 2: "race", 3: "practice"}.get(_i(b, 780))
+        phase = _i(b, 796)
+        if fr.session == "race" and 1 <= phase <= 6:           # 3: formation lap, 4: countdown, 5: green, 6: chequered
+            fr.formation = phase < 5
         fin_st = _i(b, 996)
         laps = _i(b, 812)
         fr.race_laps = laps if 0 < laps < 1000 else 0
@@ -1954,6 +1959,7 @@ class _UDPPort:
 
 class _UDPReader(Reader):
     port = 0
+    procs = ()                                   # the game's exe, or part of it
     fallback = None
 
     def __init__(self, port=None, fallback=None):
@@ -2013,8 +2019,15 @@ class _UDPReader(Reader):
     def parse(self, data):
         raise NotImplementedError
 
+    def silent(self):
+        """Nothing usable for two seconds: paused, in the menus, or gone."""
+        return time.monotonic() - self.last_rx >= 2.0
+
     def connected(self):
-        return not self._closed and (time.monotonic() - self.last_rx < 2.0)
+        """These games send nothing while they're paused: as long as the game runs, it's the same race."""
+        if self._closed or not self.last_rx:
+            return False
+        return not self.silent() or bool(self.procs and running(*self.procs))
 
     def read(self):
         with self.lock:
@@ -2076,6 +2089,7 @@ _U_WRC = _S_WRC.unpack_from
 
 class EAWRCReader(_UDPReader):
     name = "EA WRC"
+    procs = ("wrc.exe",)                         # (not "wrc": that's also Nacon's WRC games, wrcg.exe)
     port = WRC_PORT
     share_port = False
 
@@ -2147,7 +2161,7 @@ class F1Reader(_UDPReader):
         self.events = []
         self.race_over = False
         self.car_ahead, self.car_behind = None, None
-        self._uid = None
+        self._uid, self._restart = None, False
         super().__init__(port, fallback)
 
     @staticmethod
@@ -2200,6 +2214,7 @@ class F1Reader(_UDPReader):
         if uid != self._uid and uid != _ZERO8:
             if self._uid is not None:
                 self._new_session()
+                self._restart = True
             self._uid = uid
         if pid == 0 and len(d) >= 29 + 22 * 60:
             cars, meta = [], []
@@ -2357,6 +2372,7 @@ class F1Reader(_UDPReader):
         fr.field = self._field(me, L)
         if self.events:
             fr.sim_events, self.events = self.events, []
+        fr.restart, self._restart = self._restart, False
         return fr
 
     def _field(self, me, tlen):
@@ -2514,8 +2530,9 @@ class ForzaReader(_UDPReader):
             self.lap_len = None                       # maybe another track: learnt again on the first lap
         if self._race_t is None or race_t != self._race_t:
             if self._finished is not None and race_t > self._race_t + 0.5:     # it was a pause after all
-                self._finished = None
-            self._race_t, self._race_t_since = race_t, now
+                self._finished, self._restart = None, True
+            if self._finished is None:
+                self._race_t, self._race_t_since = race_t, now
         elif self._finished is None and spd > 3.0 and self._just_lapped(now) and now - self._race_t_since >= 2.0:
             self._finish()                                                      # the clock stopped at the line
         if self._finished is not None:
@@ -2540,6 +2557,7 @@ class ForzaReader(_UDPReader):
             f.tyre_temps = temps
         f.position = pos
         f.session = "race" if pos > 0 else "practice"
+        f.formation = False if pos > 0 else None      # (Forza has no formation laps)
         self._last = f
         return f
 
