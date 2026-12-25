@@ -26,8 +26,14 @@ jobs:
       - name: Python 3.12 with Tk, pyflakes and Xvfb
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q python3-tk python3-pyflakes xvfb
+          sudo apt-get install -y -q python3-tk python3-venv python3-pyflakes xvfb
+      - name: The openai package (test_free_ai uses the real one), at the version in sim_cast.py.lock
+        run: |
+          VER="$(grep -A1 '^name = "openai"$' sim_cast.py.lock | sed -n 's/^version = "\(.*\)"$/\1/p')"
+          [ -n "$VER" ] || { echo "openai not found in sim_cast.py.lock"; exit 1; }
+          /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q "openai==$VER"
       - name: tools/run_tests.sh --gui
         env:
-          PYTHON: /usr/bin/python3
+          PYTHON: ${{ runner.temp }}/venv/bin/python
         run: tools/run_tests.sh --gui
