@@ -146,6 +146,12 @@ def load_config(path=None):
 def clean_config(cfg):
     if cfg.get("tts") in ("edge", "kokoro", "google", "openai"):      # settings from SimCast 1.0
         cfg["tts"] = "on"
+    for k, usual in DEFAULTS.items():                      # a hand-edited or damaged file: only text where text goes
+        if isinstance(usual, str) and not isinstance(cfg.get(k), str):
+            v = cfg.get(k)
+            cfg[k] = str(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else usual
+        elif isinstance(usual, bool) and not isinstance(cfg.get(k), bool):
+            cfg[k] = bool(cfg[k]) if isinstance(cfg.get(k), (int, float)) else usual
     for k, opts in CHOICES.items():
         if cfg.get(k) not in opts:
             cfg[k] = DEFAULTS[k]
@@ -387,7 +393,13 @@ class SimCast:
         if mode != self._mode_cand:
             self._mode_cand, self._mode_n = mode, 0
         self._mode_n += 1
-        if self._mode_n >= 30 or self.last_frame_t is None:
+        need, tr = 30, self.tracker
+        if self.mode in ("field", "nascar") and mode in ("solo", "nascar_solo") and frame.track == tr.track and \
+                (frame.session or "practice") == tr.session:
+            if tr.finished:                          # the race is over and everyone has left: nothing new to follow
+                return
+            need = 300                               # the same race: the other cars are most likely back in a moment
+        if self._mode_n >= need or self.last_frame_t is None:
             self.mode = mode
             self.tracker = self._make_tracker(mode)
             self.director.set_tracker(self.tracker)

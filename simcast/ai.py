@@ -387,7 +387,30 @@ def describe(e, writer):
     return k.replace("_", " ") + (f": {', '.join(n(x) for x in c)}" if c else "")
 
 
-def parse_item(item, pit=True):
+# What models write around the words, asked not to: nobody should hear it read out.
+_THINK = re.compile(r"<think(?:ing)?>.*?(?:</think(?:ing)?>|$)", re.S | re.I)
+_ACTION = r"(?:(?:softly|slightly|nervously|loudly|both|brief|short|long|dramatic) )?(?:laugh|chuckl|giggl|sigh|paus|gasp|" \
+          r"grin|smil|whisper|shout|scream|yell|groan|clap|cheer|snort|beat\b|excited|exhal|inhal|clears? (?:his|her|their|" \
+          r"my)? ?throat|deadpan|dry|sarcastic|crosstalk|over the)[^()\[\]*]{0,40}"
+_STAGE = re.compile(rf"\({_ACTION}\)|\[{_ACTION}\]|(?<!\*)\*{_ACTION}\*(?!\*)", re.I)
+_MARKS = re.compile(r"[*`#\[\]\u200b-\u200d\ufe0e\ufe0f\u2600-\u27bf\U0001f000-\U0001faff]|(?<!\w)_+|_+(?!\w)")
+
+
+def spoken_text(text, names=()):
+    """The words to say from the AI's text: no markdown, stage directions, emojis, or 'Ben:' in front."""
+    text = _MARKS.sub("", _STAGE.sub(" ", _THINK.sub(" ", str(text or ""))))
+    text = re.sub(r"\s+([,.!?])", r"\1", " ".join(text.split())).strip().strip('"\u201c\u201d').strip()
+    who = "|".join(re.escape(n) for n in ("lead", "analyst", "pit", "reporter", *names) if n)
+    return re.sub(rf"^(?:{who})\s*:\s*", "", text, flags=re.I).strip('"\u201c\u201d ')
+
+
+def _names(cfg):
+    """The commentators' names as a model may put them in front of a line."""
+    full = [str(cfg.get(k) or "").strip() for k in ("lead_name", "analyst_name", "pit_name")]
+    return tuple(dict.fromkeys(full + [n.split()[0] for n in full if n]))
+
+
+def parse_item(item, pit=True, names=()):
     """One {"who", "text", "energy", "mood"} from the AI as a Line, or None."""
     if not isinstance(item, dict):
         return None
@@ -395,22 +418,25 @@ def parse_item(item, pit=True):
     who = {"lead": LEAD, "analyst": ANALYST, "pit": PIT, "reporter": PIT}.get(who)
     if who is None or (who == PIT and not pit):
         who = ANALYST if who is None else LEAD
-    text = " ".join(str(item.get("text", "")).split()).strip().strip('"')
-    if not text or len(text) > MAX_LINE_CHARS:
+    text = item.get("text")
+    text = spoken_text(text, names) if isinstance(text, str) else ""
+    if not re.search(r"\w", text) or len(text) > MAX_LINE_CHARS:
         return None
     try:
         energy = max(0, min(3, int(item.get("energy", 1))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         energy = 1
     mood = str(item.get("mood", "")).lower().strip()
     return Line(who, text, energy, mood if mood in persona.MOODS else "")
 
 
-def parse_lines(raw, json_reply, pit=True, opener=LEAD):
+def parse_lines(raw, json_reply, pit=True, opener=LEAD, names=()):
     d = json_reply(raw) if raw else None
-    if not d or not isinstance(d.get("lines"), list):
-        return []
-    out = [ln for ln in (parse_item(it, pit) for it in d["lines"][:6]) if ln]
+    items = d.get("lines") if isinstance(d, dict) else None
+    if not isinstance(items, list):                    # cut off, or just the list: whatever lines are whole
+        raw = _THINK.sub(" ", raw or "")
+        items = LineStream().feed(raw if '"lines"' in raw else f'"lines": {raw}')
+    out = [ln for ln in (parse_item(it, pit, names) for it in items[:6]) if ln]
     _alternate(out, opener)
     return out
 
@@ -527,7 +553,7 @@ class AIBooth:
             return False
         self.busy, self.last_req = True, self.clock()
         cfg = dict(self.cfg_fn(), _purpose=purpose)          # the provider picks the model for the job
-        pit = cfg.get("pit_reporter", True)
+        pit, names = cfg.get("pit_reporter", True), _names(cfg)
         me = (cfg.get("driver_name") or "").strip() or "The driver marked VIEWER'S DRIVER"
         nascar_on = "BROADCAST: this is a NASCAR" in (brief or "")
         system = SYSTEM.format(
@@ -549,7 +575,7 @@ class AIBooth:
 
             def on_text(piece):
                 for item in ls.feed(piece):
-                    ln = parse_item(item, pit)
+                    ln = parse_item(item, pit, names)
                     if ln is None or sent[0] >= 6:
                         continue
                     if ln.who != PIT:
@@ -561,7 +587,7 @@ class AIBooth:
                         self.log(f"AI booth: {e}")
             raw = self.stream_fn(cfg, msgs, on_text, max_tokens=max_tokens, timeout=TIMEOUT)
             if sent[0] == 0:                                   # no line objects came through: parse the whole
-                lines = parse_lines(raw, self.json_reply, pit, opener)
+                lines = parse_lines(raw, self.json_reply, pit, opener, names)
                 if lines:
                     on_lines(lines, dict(info or {}, took=self.clock() - t0))
                     sent[0] = len(lines)
@@ -577,7 +603,7 @@ class AIBooth:
                     return
                 raw = self.chat_fn(cfg, msgs, max_tokens=max_tokens,
                                    timeout=CONVO_TIMEOUT if purpose == "convo" else TIMEOUT)
-                lines = parse_lines(raw, self.json_reply, pit, opener)
+                lines = parse_lines(raw, self.json_reply, pit, opener, names)
                 self.failures = 0
                 self.last_error = ""
                 if lines and screen_fn is not None:

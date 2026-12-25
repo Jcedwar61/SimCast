@@ -217,6 +217,87 @@ s = run(back, 300, laps=8)
 check(s.kinds("retired") == [("retired", ["Bravo"])] and ("recovered", ["Bravo"]) in s.kinds("recovered") and not s.kinds("moment"),
       f"a car that was gone and is back: said so, and no 'moment' ({s.kinds('retired', 'recovered', 'moment')})")
 
+# ---------------------------------------------------------------- the running order in a busy field
+
+
+def busy(t):
+    """Two cars at the back swap every half second, all race; Bravo passes Alpha for good at 100 s."""
+    d = pack(t, gap=.01)
+    if t > 20:
+        d[5] = d[4] + (.001 if int(t * 2) % 2 else -.001)
+    if t > 100:
+        d[1] = d[0] + min(.004, (t - 100) * .002)
+    return d
+
+
+s = run(busy, 160, laps=8, me=2)
+lead = [t for t, k, c, _ in s.events if k == "overtake" and c == ["Bravo", "Alpha"]]
+check(len(lead) == 1 and lead[0] < 103, f"a pass for the lead is called while others swap places at the back ({lead})")
+
+
+def late_move(t):
+    """...and Echo is fifth at the line, having passed Delta just before it."""
+    d = pack(t, gap=.01)
+    if d[3] > 2.995:
+        d[4] = d[3] + .002
+    return d
+
+
+s = run(late_move, 260, laps=3)
+fin = [e["pos"] for _, k, c, e in s.events if k == "player_finish"]
+check(fin == [4], f"the finishing position is the one at the line ({fin})")
+
+
+def lost_leader(t):
+    d = pack(t, gap=.004)
+    if t > 100:
+        d[0] = None
+    if t > 101:
+        d[2] = d[1] + .002                                   # second and third swap while the leader is missing
+    return d
+
+
+s = run(lost_leader, 130, laps=8)
+check(not [c for k, c in s.kinds("overtake", since=99) if "Alpha" in c], f"a car that has vanished passes nobody ({s.kinds('overtake')})")
+check(s.kinds("retired") == [("retired", ["Alpha"])], f"...and is out ({s.kinds('retired')})")
+
+
+def leavers(t):
+    """The first two leave soon after they finish; one that is only missing for a moment is still counted."""
+    d = pack(t, gap=.05)
+    for i in (0, 1):
+        if d[i] > 3.03:
+            d[i] = None
+    return d
+
+
+s = run(leavers, 290, laps=3)
+fin = [(k, e["pos"]) for _, k, c, e in s.events if k in ("podium", "player_finish")]
+check(fin == [("podium", 2), ("podium", 3), ("player_finish", 5)], f"finishing positions with cars leaving ({fin})")
+
+
+def cut_laps(i, t):
+    """Alpha is quickest, but no lap of Alpha's counts: the sim gives the time, and no best."""
+    n = int(max(0, pack(t)[i]))
+    lap = 79.0 if i == 0 else 80.0 + i / 10
+    return dict(last=lap + (3 - n) if n else None, best=None if i == 0 or not n else lap + (3 - n))
+
+
+s = run(pack, 230, laps=8, per_car=cut_laps)
+fast = s.kinds("fastest_lap")
+check(fast and ("fastest_lap", ["Alpha"]) not in fast, f"no fastest lap from laps that don't count ({fast})")
+
+
+def all_gone(t):
+    return pack(t, gap=.02) if t < 5 + 80 * 3.13 else [None] * 6
+
+
+s = run(all_gone, 330, laps=3)
+check(s.cast.mode == "field" and len(s.kinds("intro")) == 1 and s.cast.director.wrapped,
+      f"everyone leaves after the race: signed off, not a new show ({s.cast.mode}, {len(s.kinds('intro'))} intros)")
+s = run(lambda t: pack(t) if not 60 < t < 65 else [None] * 6, 90, laps=8)
+check(s.cast.mode == "field" and len(s.kinds("intro")) == 1, "the other cars missing for five seconds: the same race goes on")
+
 # ---------------------------------------------------------------- only your car
 c = Show()
 for k in range(200 * FPS):

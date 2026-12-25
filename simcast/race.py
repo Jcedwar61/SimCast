@@ -90,6 +90,7 @@ class Car:
         self.best = None
         self.pb = None                                   # its best lap by our own reckoning, before the one just done
         self.lap_due = None                              # a lap just finished whose time the sim hasn't given yet
+        self.sim_best = None
         self.fast_due = None                             # a quick lap the sim's best doesn't confirm (yet)
         self.sim_last = None                             # the last lap time as the sim gives it
         self.final_pos = None                            # where it finished
@@ -144,7 +145,7 @@ class RaceTracker:
         self.cars: dict = {}
         self.cond: dict = {}                             # weather, temperatures, the viewer's fuel and tyres
         self.order: list = []
-        self._cand, self._cand_since = None, 0.0
+        self._swapped = {}                              # (ahead, behind) in our order, since when it's the other way
         self.track_len = 4000.0
         self.race_laps = 0
         self.time_left = None
@@ -276,7 +277,7 @@ class RaceTracker:
         for k in ("start_t", "_start_review_due"):
             if getattr(self, k) is not None:
                 setattr(self, k, getattr(self, k) + gap)
-        self._cand_since += gap
+        self._swapped = {k: t + gap for k, t in self._swapped.items()}
         self._neutral_t += gap
 
     # ------------------------------------------------------------------ cars and timing loops
@@ -505,7 +506,7 @@ class RaceTracker:
         c._laps_seen = laps
         c.laps_before = prev_laps
         sim_best, sim_last = e.get("best"), e.get("last")
-        was_last, c.sim_last = c.sim_last, sim_last
+        was_last, c.sim_last, c.sim_best = c.sim_last, sim_last, sim_best
         if sim_best is not None:
             c.best = sim_best                                # the sim knows which laps counted
         if prev_laps is None:
@@ -548,7 +549,7 @@ class RaceTracker:
             return
         first_racing_lap = self.session == "race" and laps <= 1
         improved = c.pb is None or lap_time < c.pb - 1e-3
-        unsure = sim_best is not None and lap_time < sim_best - 0.002
+        unsure = lap_time < sim_best - 0.002 if sim_best is not None else self._bests_given()
         if not unsure:
             c.last = lap_time
             if not pit_lap and not first_racing_lap and not neutral:
@@ -556,7 +557,7 @@ class RaceTracker:
                 del c.laps_timed[:-LAPS_KEPT]
         if improved and not unsure:
             c.pb = lap_time
-        if sim_best is None:
+        if sim_best is None and not unsure:
             c.best = lap_time if c.best is None else min(c.best, lap_time)
         if self.session != "race" or pit_lap or first_racing_lap or neutral:
             return
@@ -564,6 +565,11 @@ class RaceTracker:
             c.fast_due = (lap_time, laps, improved, now + 1.5)
         else:
             self._quick_lap(c, lap_time, laps, improved, now, ev)
+
+    def _bests_given(self):
+        """The sim gives everyone's best lap, so a car without one hasn't done a lap that counts."""
+        ran = [c for c in self.cars.values() if c.laps and not c.gone]
+        return sum(c.sim_best is not None for c in ran) * 2 >= len(ran) > 2
 
     def _quick_lap(self, c, lap_time, laps, improved, now, ev):
         if improved:
@@ -582,14 +588,21 @@ class RaceTracker:
     # ------------------------------------------------------------------ order, gaps
     def _sort(self):
         if self.session == "race":
-            cars = [c for c in self.cars.values() if not c.gone]
+            cars = [c for c in self.cars.values() if not c.gone and c.seen >= self._last_update]
             if cars and all(c.sim_pos > 0 for c in cars):
                 out = [c.id for c in sorted(cars, key=lambda c: c.sim_pos)]
             else:
                 out = [c.id for c in sorted(cars, key=lambda c: -(c.dist or 0.0))]
-            # one that finished and left keeps its place: the sim moves the rest up
-            for c in sorted((c for c in self.cars.values() if c.gone and c.final_pos), key=lambda c: c.final_pos):
-                out.insert(c.final_pos - 1, c.id)
+            # The sim moves everyone up when a car leaves. One that has finished keeps its place, and so does one
+            # that's only missing from the data (not called gone yet).
+            away = []
+            for i, cid in enumerate(self.order):
+                c = self.cars.get(cid)
+                if c is not None and c.seen < self._last_update and \
+                        (c.final_pos or not (c.gone or c.status in ("dnf", "dsq"))):
+                    away.append(((c.final_pos or i + 1) - 1, i, cid))
+            for i, _, cid in sorted(away):
+                out.insert(i, cid)
             return out
         cars = [c for c in self.cars.values() if not c.gone or c.best is not None]    # a time stands when its car leaves
         return [c.id for c in sorted(cars, key=lambda c: (c.best is None, c.best or 0.0, c.sim_pos or 999))]
@@ -692,14 +705,13 @@ class RaceTracker:
 
     def _order(self, now, ev):
         cand = self._sort()
-        if cand != self._cand:
-            self._cand, self._cand_since = cand, now
-            if self.order and len(self.order) == len(cand) and set(self.order) == set(cand):
-                return
         if cand == self.order:
+            self._swapped = {}
             return
-        if self.order and set(self.order) == set(cand) and now - self._cand_since < ORDER_SETTLE:
-            return
+        if self.started and self.order:
+            cand = self._settled(cand, now)
+            if cand == self.order:
+                return
         old, self.order = self.order, cand
         if not old or not self.started or self.session != "race" or self.finished:
             return
@@ -728,6 +740,31 @@ class RaceTracker:
             ev.append(Event("overtake", now, prio, (cid,) + tuple(victims),
                             {"pos": pos, "lead": lead, "multi": len(vs) > 1, "battle_len": self._battle_len(vs[0], a, now),
                              "gap_before": gap_before, "lane": lane_word(a.lat, vs[0].lat) if vs else None}, ttl=10, key=f"ovt{cid}>{victims[0]}@{int(now)}"))
+
+    def _settled(self, cand, now):
+        """Our order with the changes that have held for a moment. Each pair of cars is timed on its own: in a big
+        field somebody is always swapping, and that mustn't hold up everyone else's."""
+        at = {cid: i for i, cid in enumerate(cand)}
+        out = [cid for cid in self.order if cid in at]
+        known = set(out)
+        swapped = {}
+        for i, a in enumerate(out):
+            for b in out[i + 1:]:
+                if at[b] < at[a]:
+                    swapped[a, b] = self._swapped.get((a, b), now)
+        self._swapped = swapped
+        ready = {k for k, t in swapped.items() if now - t >= ORDER_SETTLE}
+        moved = bool(ready)
+        while moved:
+            moved = False
+            for i in range(len(out) - 1):
+                if (out[i], out[i + 1]) in ready:
+                    out[i], out[i + 1] = out[i + 1], out[i]
+                    moved = True
+        for i, cid in enumerate(cand):                       # new ones, and ones that are back
+            if cid not in known:
+                out.insert(i, cid)
+        return out
 
     def _battle_len(self, ahead, behind, now):
         b = self.battles.get((ahead.id, behind.id))
@@ -939,6 +976,7 @@ class RaceTracker:
                 ev.append(Event("winner", now, 100, (leader.id,), {}, ttl=30, key="winner"))
         if self.winner is None:
             return
+        order = order or self._sort()
         for c in self.cars.values():
             if c.finished or c.gone or c.status in ("dnf", "dsq"):
                 continue
@@ -947,7 +985,7 @@ class RaceTracker:
             if not done:
                 continue
             c.finished = True
-            pos = self.pos_of(c.id) or c.position
+            pos = order.index(c.id) + 1 if c.id in order else c.position
             c.final_pos = pos or None
             if c.player:
                 ev.append(Event("player_finish", now, 88, (c.id,), {"pos": pos, "grid": c.grid}, ttl=40,

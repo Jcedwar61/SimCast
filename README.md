@@ -39,6 +39,11 @@ each other: while SimCoach's coach or crew speaks, the booth drops under them an
 * **Formation laps, safety cars and photo finishes are called properly:** a formation lap isn't the start, nobody is
   "fighting" or setting fastest laps behind the safety car, a pass on the line decides the winner, laps the sim doesn't
   count aren't best laps, and the booth stays on air until the podium and your car are home.
+* **Big fields are followed properly:** with cars swapping places all the time, a pass or a finishing position further up
+  could be missed or called wrong. A car that drops out no longer turns up in the order again, and when everybody
+  leaves after the race the booth signs off instead of starting a new show.
+* **The AI booth reads out only the words:** no "asterisk", "(laughs)", emojis or "Ben:" when a model writes them, and a
+  reply that's cut short still airs the lines that are whole.
 * **Pausing works in every sim:** F1, Forza, EA WRC and DiRT Rally 2.0 send nothing while they're paused, and SimCast
   took that for the end: the race started again, or a rally stage never got its finish. Now it carries on (with the game
   on the same PC). And while a game is paused or closed, the booth waits instead of talking on.

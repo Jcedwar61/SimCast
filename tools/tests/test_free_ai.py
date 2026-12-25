@@ -243,4 +243,27 @@ from simcast.usage import parse_rates                   # noqa: E402
 check(parse_rates("openai 2.0.5/8, groq ., deepseek .3/1.2, elevenlabs 40") == {"deepseek": (0.3, 1.2), "elevenlabs": (40.0,)},
       "cost rates: a typo is skipped, not an error that locks Settings")
 srv.shutdown()
+# ---------------------------------------------------------------- what models write around the words
+from simcast import ai as ai_text                                         # noqa: E402
+
+for raw, want in (("**What** a *move*!", "What a move!"), ("(laughs) Right.", "Right."), ("[pause] Go on.", "Go on."),
+                  ("*chuckles* Oh, Kate.", "Oh, Kate."), ("Ben: hello there", "hello there"), ("\U0001f525 Wow! \U0001f525", "Wow!"),
+                  ("<think>hm</think>Yes.", "Yes."), ("Well (sighs), it's gone.", "Well, it's gone."),
+                  ("He's P3 (out of 20).", "He's P3 (out of 20)."), ("Kate, look: Ben's right.", "Kate, look: Ben's right."),
+                  ("Lead change! Carter", "Lead change! Carter")):
+    got = ai_text.spoken_text(raw, ("Ben", "Kate"))
+    check(got == want, f"spoken text: {raw!r} -> {got!r}")
+for raw, want in (('{"lines": [{"who": "lead", "text": "Yes", "energy": 1e999}]}', ["Yes"]),
+                  ('[{"who": "lead", "text": "Hi there"}, {"who": "analyst", "text": "Yes"}]', ["Hi there", "Yes"]),
+                  ('{"lines": [{"who": "lead", "text": "One"}, {"who": "analyst", "text": "Tw', ["One"]),
+                  ('{"lines": [{"who": "lead", "text": ["a"]}, {"who": "lead", "text": null}, 5]}', []),
+                  ("null", []), ("no JSON here", []), ("", [])):
+    got = [ln.text for ln in ai_text.parse_lines(raw, providers._json_reply)]
+    check(got == want, f"AI reply {raw[:44]!r} -> {got}")
+
+# ---------------------------------------------------------------- a settings file with the wrong things in it
+for junk in (None, [1, 2], {"a": 1}, 5, True, "", 1e308):
+    cfg = clean_config({k: junk for k in DEFAULTS})
+    bad = [k for k, v in DEFAULTS.items() if isinstance(v, (str, bool)) and not isinstance(cfg[k], type(v))]
+    check(not bad, f"settings all set to {junk!r}: text stays text, switches stay switches ({bad[:4]})")
 done()
