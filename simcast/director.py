@@ -38,6 +38,7 @@ class Director:
         self.convo_booth = convo_booth                       # a second one for the conversations (its own provider)
         self.log = log
         self.writer = Writer(tracker, cfg_fn(), seed=seed)
+        tracker.on_new_session = self.new_session
         self.pending: list = []
         self._keys: dict = {}
         self.followups: deque = deque()                      # (lines, made, priority)
@@ -119,9 +120,9 @@ class Director:
         if kind and (len(names) >= 2 or kind == "retired"):
             self.memory.note(kind, names, self.tr.track)
 
-    def _end_of_race(self, now):
+    def _end_of_race(self, now, settled=False):
         """The flag has fallen and the dust settled: the race goes into the booth's memory, once."""
-        if self._remembered or self.winner_t is None or now - self.winner_t < 20:
+        if self._remembered or self.winner_t is None or (now - self.winner_t < 20 and not settled):
             return
         self._remembered = True
         if self._remembering():
@@ -179,8 +180,18 @@ class Director:
             return
         assist.background("Race report", lambda: assist.write_report(cfg, path, facts, log=self.log), log=self.log)
 
+    def new_session(self, now):
+        """The tracker is about to start afresh (qualifying to the race, a restart, the next race): the show does too,
+        or the calls made once a race (the intro, the start, the winner) would never be made again. A finished race
+        is remembered and written up first, when the sign-off hadn't got there yet."""
+        if self.on_air and self.tr.finished:
+            self._end_of_race(now, settled=True)
+            self.finish_recap(demo=not self.recording)
+        self.reset()
+
     def set_tracker(self, tr):
         self.tr = tr
+        tr.on_new_session = self.new_session
         self.writer.tr = tr
         self.reset()
 
@@ -191,6 +202,8 @@ class Director:
         except Exception:
             pass
         self.pending.clear()
+        self.transcript.clear()
+        self.recent_events.clear()
         self._keys.clear()
         self.followups.clear()
         self.ai_filler = None
@@ -250,10 +263,10 @@ class Director:
         if self.held_since is not None:
             held = min(CATCH_UP_MAX, now - self.held_since)
             for e in self.pending:
-                e.t += held
-            self.followups = type(self.followups)((ln, made + held, p) for ln, made, p in self.followups)
+                e.t = min(now, e.t + held)               # (what happened during the hold is no newer than now)
+            self.followups = type(self.followups)((ln, min(now, made + held), p) for ln, made, p in self.followups)
             if self.ai_filler:
-                self.ai_filler = (self.ai_filler[0], self.ai_filler[1] + held)
+                self.ai_filler = (self.ai_filler[0], min(now, self.ai_filler[1] + held))
             self.held_since = None
         return False
 
@@ -294,7 +307,6 @@ class Director:
         if self.audio.speaking(now):
             if top is not None and top.priority >= CUT_IN and \
                     self._score(top, now) >= self.audio.current_priority + CUT_MARGIN:
-                self.audio.interrupt(now)
                 self._air_event(top, now, interrupting=True)
             return
         idle = self.audio.idle_for(now)
@@ -309,6 +321,8 @@ class Director:
                 self.followups.popleft()
             elif idle >= 0.4:
                 self.followups.popleft()
+                # The rest of this exchange waits its turn behind the line now going out: it isn't getting stale.
+                self.followups = deque((ln, now if m == made and p == prio else m, p) for ln, m, p in self.followups)
                 self._air(lines, prio, now)
                 if self._wrap_asked is not None:
                     self.wrapped = True
@@ -338,7 +352,8 @@ class Director:
             if not mid_story and talk is not None and talk.busy and \
                     now - self._filler_asked < AI_WAIT:
                 return                                           # the AI's conversation is on its way
-            lines = self.writer.filler(now, cfg.get("focus", "balanced"))
+            say = self.writer.filler if idle >= quiet_s else self.writer.next_beat
+            lines = say(now, cfg.get("focus", "balanced"))
             if lines:
                 self._air(lines, 20, now)
             elif not mid_story:
@@ -404,6 +419,8 @@ class Director:
         lines = self._merge(e, now) or self.writer.event(e, now, interrupting=interrupting)
         if not lines:
             return
+        if interrupting:                                        # only now: there's something to cut in with
+            self.audio.interrupt(now)
         self.followups.clear()
         try:
             self.writer.feel(e, lines)                          # how it's said: the feeling of the moment

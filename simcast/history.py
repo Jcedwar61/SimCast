@@ -1,8 +1,8 @@
 """The real race behind this one, when Historic Roster started it.
 
 Historic Roster (a race launcher for Assetto Corsa that recreates real races: real grids, cars and tracks) writes
-%APPDATA%\\SimCast\\race_context.json each time it sets a race up: the event, the real grid and result, the real
-race-day conditions and which real driver's seat the player took. With it the booth can talk about history ("in
+%APPDATA%\\SimCast\\race_context.json each time it sets a race up: the event, the real grid and result, and the
+real race-day conditions. With it the booth can talk about history ("in
 2006 this one went to Schumacher"). Without it nothing changes.
 
 The file is used only for Assetto Corsa, when its track matches the session's and it was written in the last 12
@@ -20,7 +20,7 @@ import unicodedata
 from datetime import date, datetime, timezone
 from typing import Optional
 
-SCHEMA = 2
+SCHEMAS = (1, 2)          # 1 also had the player's seat and stand-in cars, which SimCast no longer uses
 MAX_AGE_S = 12 * 3600
 FILE_NAME = "race_context.json"
 SPOILERS = ("after", "always", "never")
@@ -153,7 +153,7 @@ class RaceContext:
             if log:
                 log(f"Historic Roster race context unreadable: {e}")
             return None
-        if not isinstance(d, dict) or d.get("schema") != SCHEMA:
+        if not isinstance(d, dict) or d.get("schema") not in SCHEMAS:
             if log:
                 log(f"Historic Roster race context: unknown schema {d.get('schema') if isinstance(d, dict) else '?'}")
             return None

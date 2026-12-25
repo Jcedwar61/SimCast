@@ -32,7 +32,7 @@ die() { printf 'SimCast: %s\n' "$*" >&2; exit 1; }
 APPID="" PREFIX="" WINE="" SETUP="" NAME="" SILENT=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --game) g="${2:-}"; [ -n "${GAMES[$g]:-}" ] || die "unknown game '$g' (see --list)"; APPID="${GAMES[$g]}"; NAME="$g"; shift 2;;
+    --game) g="${2:-}"; [ -n "${GAMES[$g]:-}" ] || die "unknown game '$g' (see --list)"; APPID="${GAMES[$g]}"; NAME="${NAME:-$g}"; shift 2;;
     --appid) APPID="${2:-}"; NAME="${NAME:-app$APPID}"; shift 2;;
     --prefix) PREFIX="$(realpath -m "${2:-}")"; NAME="${NAME:-wine}"; shift 2;;
     --wine) WINE="${2:-}"; shift 2;;
@@ -40,7 +40,7 @@ while [ $# -gt 0 ]; do
     --name) NAME="${2:-}"; shift 2;;
     --silent) SILENT=1; shift;;
     --list) for k in "${!GAMES[@]}"; do printf '  --game %-9s %-28s (app id %s)\n' "$k" "${GAME_NAMES[$k]}" "${GAMES[$k]}"; done | sort; exit 0;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0;;
     *) die "unknown option '$1' (try --help)";;
   esac
 done
@@ -83,7 +83,9 @@ WINE="${WINE:-$(command -v wine64 || command -v wine || true)}"
 ENVV=(WINEPREFIX="$PREFIX" WINEDEBUG=-all)
 if [ -n "$PROTON" ]; then
   LIBS="$PROTON/files/lib64:$PROTON/files/lib:$PROTON/dist/lib64:$PROTON/dist/lib"
-  ENVV+=(LD_LIBRARY_PATH="$LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" WINESERVER="$(dirname "$WINE")/wineserver")
+  ENVV+=(LD_LIBRARY_PATH="$LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" WINESERVER="$(dirname "$WINE")/wineserver"
+         # Proton starts games with these, and a second program in the prefix has to match or it won't start
+         WINEESYNC="${WINEESYNC:-1}" WINEFSYNC="${WINEFSYNC:-1}")
 fi
 
 say "Game prefix: $PREFIX"
@@ -142,7 +144,7 @@ cat > "$HOME/.local/share/applications/simcast-$NAME.desktop" <<DESK
 Type=Application
 Name=SimCast (${GAME_NAMES[$NAME]:-$NAME})
 Comment=Live TV-style race commentary
-Exec=$LAUNCH
+Exec="$LAUNCH"
 Icon=$ICON
 Categories=Game;
 DESK
@@ -151,4 +153,4 @@ say ""
 say "SimCast is installed."
 say "  Start ${GAME_NAMES[$NAME]:-the game}, then run: $LAUNCH"
 say "  (or 'SimCast (${GAME_NAMES[$NAME]:-$NAME})' in your applications menu)."
-[ -n "$APPID" ] && say "  Steam Deck: add $LAUNCH to Steam as a non-Steam game to start it from Game Mode."
+if [ -n "$APPID" ]; then say "  Steam Deck: add $LAUNCH to Steam as a non-Steam game to start it from Game Mode."; fi

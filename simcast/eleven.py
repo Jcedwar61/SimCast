@@ -81,7 +81,18 @@ def fetch_in_background(cfg, log=None):
         threading.Thread(target=fetch_voices, args=(cfg, log), daemon=True, name="eleven-voices").start()
 
 
-def synth(cfg, voice_id, text, mood, path, timeout=20.0):
+def _model_refused(e):
+    """Is it the model this account can't use (not a voice that's gone, or a line it won't say)?"""
+    if e.code not in (400, 403, 404, 422):
+        return False
+    try:
+        said = e.read().decode("utf-8", "replace").lower()
+    except Exception:
+        said = ""
+    return "voice" not in said or "model" in said
+
+
+def synth(cfg, voice_id, text, mood, path, timeout=8.0):
     """Speak one line to an mp3 file, with the mood as an emotion cue where the model takes one."""
     key = key_of(cfg)
     if not key:
@@ -106,7 +117,7 @@ def synth(cfg, voice_id, text, mood, path, timeout=20.0):
             return
         except urllib.error.HTTPError as e:
             last = e
-            if e.code in (400, 403, 404, 422) and model != MODELS[-1]:
+            if model != MODELS[-1] and _model_refused(e):
                 _refused.add((key[-8:], model))           # this account can't use it: don't ask again
                 continue
             raise

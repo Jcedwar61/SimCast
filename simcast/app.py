@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import traceback
@@ -23,7 +24,7 @@ from . import keystore, nascar, persona, providers, sims
 from .assist import ASSIST_CHOICES, assist_label
 
 APP_NAME = "SimCast"
-APP_VERSION = "1.22"
+APP_VERSION = "1.23"
 APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SimCast")
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 LOG_PATH = os.path.join(APP_DIR, "simcast.log")
@@ -50,9 +51,10 @@ DEFAULTS = {
     "tts": "on", "speech_rate": 0,
     "volume": 0.9, "audio_out": "", "simcoach_duck": "under",
     "chatter": "normal", "focus": "balanced", "pit_reporter": True, "ai_colour": True,
-    "driver_name": "", "ai_provider": "openai", "ai_fallback": True,
+    "driver_name": "", "ai_provider": "openai", "ai_fallback": True, "ai_free_first": True,
+    "groq_api_key": "", "openrouter_api_key": "", "groq_model": "auto", "openrouter_model": "auto",
     "openai_api_key": "", "gemini_api_key": "", "deepseek_api_key": "", "anthropic_api_key": "",
-    "elevenlabs_api_key": "", "anthropic_model": "auto", "chatterbox_url": "", "chatterbox_url2": "",
+    "elevenlabs_api_key": "", "anthropic_model": "auto",
     "openai_model": "auto", "gemini_model": "auto", "deepseek_model": "auto", "openai_tts_model": "auto",
     "f1_port": 20777, "dr2_port": 20779, "forza_port": 5300, "udp_share_simhub": True, "game_setup": True, "guide_seen": False,
     "captions": False, "captions_pos": None, "window": None,
@@ -90,14 +92,16 @@ CHOICES = {"tts": ("on", "off"), "chatter": ("quiet", "normal", "chatty"),
            "ai_assist": ASSIST_CHOICES,
            "drive_mode": ("stream", "driver"), "nascar": nascar.CHOICES,
            "history_spoilers": ("after", "always", "never")}
-SECRET_KEYS = ("openai_api_key", "gemini_api_key", "deepseek_api_key", "anthropic_api_key", "elevenlabs_api_key")
+SECRET_KEYS = ("openai_api_key", "gemini_api_key", "deepseek_api_key", "anthropic_api_key", "groq_api_key",
+               "openrouter_api_key", "elevenlabs_api_key")
+UDP_PORTS = ("f1_port", "dr2_port", "forza_port")
 
 
 def load_config(path=None):
     path = path or CONFIG_PATH
     cfg = dict(DEFAULTS)
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8-sig") as fh:       # -sig: Notepad may have saved it with a byte order mark
             d = json.load(fh)
         if isinstance(d, dict):
             cfg.update({k: v for k, v in d.items() if k in DEFAULTS})
@@ -106,7 +110,17 @@ def load_config(path=None):
     except FileNotFoundError:
         pass
     except Exception as e:
-        print(f"Settings unreadable ({e}); using defaults.")
+        # Kept, not overwritten by the next save: it holds the keys, and a typo in it can be put right by hand.
+        kept = ""
+        if isinstance(e, ValueError):
+            try:
+                os.replace(path, path + ".bad")
+                kept = f" The old file is kept as {path}.bad."
+            except OSError:
+                pass
+        msg = f"Settings unreadable ({e}); using defaults.{kept}"
+        print(msg)
+        file_log(msg)
     return clean_config(cfg)
 
 
@@ -122,7 +136,7 @@ def clean_config(cfg):
         cfg["volume"] = 0.9
     try:
         cfg["speech_rate"] = max(-30, min(30, int(cfg.get("speech_rate", 0))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         cfg["speech_rate"] = 0
     for k in ("lead_name", "analyst_name", "pit_name", "driver_name"):
         cfg[k] = " ".join(str(cfg.get(k) or "").split())[:40]
@@ -130,19 +144,29 @@ def clean_config(cfg):
         cfg[k] = " ".join(str(cfg.get(k) or "").split())[:120]
     cfg["driver_sponsors"] = str(cfg.get("driver_sponsors") or "").strip()[:2000]
     cfg["nascar_stages"] = nascar.clean_stages(cfg.get("nascar_stages"))
-    for k in ("swearing", "invent_sponsors", "nascar_voices", "twitch_moderate", "recap_ai", "season_stories"):
+    for k in ("swearing", "invent_sponsors", "nascar_voices", "twitch_moderate", "recap_ai", "season_stories",
+              "ai_free_first", "ai_fallback"):
         cfg[k] = bool(cfg.get(k, DEFAULTS[k]))
-    try:
-        cfg["obs_port"] = max(1024, min(65535, int(cfg.get("obs_port") or 8686)))
-    except (TypeError, ValueError):
-        cfg["obs_port"] = 8686
+    for k in UDP_PORTS + ("obs_port", "simhub_port"):
+        try:
+            cfg[k] = max(1024, min(65535, int(cfg.get(k) or DEFAULTS[k])))
+        except (TypeError, ValueError, OverflowError):
+            cfg[k] = DEFAULTS[k]
+    for k in SECRET_KEYS:                                  # pasted keys come with spaces and line breaks
+        cfg[k] = "".join(str(cfg.get(k) or "").split())
+    if not re.fullmatch(r"\d{3,5}x\d{3,5}", str(cfg.get("window") or "")):
+        cfg["window"] = None
+    pos = cfg.get("captions_pos")
+    if not (isinstance(pos, list) and len(pos) == 2 and
+            all(isinstance(v, (int, float)) and abs(v) < 100000 for v in pos)):
+        cfg["captions_pos"] = None
     cfg["twitch_channel"] = str(cfg.get("twitch_channel") or "").strip()[:80]
-    from .chatterbox import norm_url
-    for k in ("chatterbox_url", "chatterbox_url2"):
-        cfg[k] = norm_url(str(cfg.get(k) or "")[:200])
+    for k in ("lead_voice", "analyst_voice", "pit_voice"):
+        if str(cfg.get(k) or "").startswith("chatterbox:"):       # a voice from SimCast 1.22, taken out since
+            cfg[k] = DEFAULTS[k]
     try:
         cfg["recap_offset"] = max(0, min(36000, int(cfg.get("recap_offset") or 0)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         cfg["recap_offset"] = 0
     cfg["check_updates"] = bool(cfg.get("check_updates", True))
     cfg["update_skip"] = str(cfg.get("update_skip") or "")[:40]
@@ -194,9 +218,8 @@ class SimCast:
                                           label_fn=providers.convo_label, log=log) if booth else None
         if booth:
             providers.detect_in_background(self.cfg, log=log)
-            from . import chatterbox, eleven
+            from . import eleven
             eleven.fetch_in_background(self.cfg, log=log)
-            chatterbox.fetch_in_background(self.cfg, log=log)
         self.director = Director(self.tracker, self.audio, self.config, booth=self.booth, log=log,
                                  convo_booth=self.convo_booth)
         self.memory = Memory(os.path.join(APP_DIR, "memory.json"), log=log) if save else None
@@ -208,6 +231,7 @@ class SimCast:
         self.source = None
         self.demo = None
         self.readers = None
+        self._reopen = False                               # a UDP port changed: open the sims' readers again
         self.last_frame_t = None
         self.lock = threading.RLock()
         self.sims = []                     # detect.scan(): the supported sims installed on this PC
@@ -230,6 +254,7 @@ class SimCast:
     def update_settings(self, changes):
         """From the Settings window. Unknown keys are ignored; key fields are only replaced when something's typed."""
         with self.lock:
+            ports = [self.cfg.get(k) for k in UDP_PORTS + ("udp_share_simhub",)]
             for k, v in (changes or {}).items():
                 if k not in DEFAULTS:
                     continue
@@ -239,6 +264,8 @@ class SimCast:
                     v = bool(v)
                 self.cfg[k] = v.strip() if isinstance(v, str) else v
             self.cfg = clean_config(self.cfg)
+            if ports != [self.cfg.get(k) for k in UDP_PORTS + ("udp_share_simhub",)]:
+                self._reopen = True
             if self.save_enabled:
                 save_config(self.cfg)
         if self.captions_server is not None or self.chat is not None or any(
@@ -251,9 +278,6 @@ class SimCast:
         if self.booth is not None and (changes or {}).get("elevenlabs_api_key"):
             from . import eleven
             eleven.fetch_in_background(self.cfg, log=self.log)
-        if self.booth is not None and any(k in (changes or {}) for k in ("chatterbox_url", "chatterbox_url2")):
-            from . import chatterbox
-            chatterbox.fetch_in_background(self.cfg, log=self.log)
         if self.booth is not None and any(k in SECRET_KEYS for k in (changes or {})):
             providers.detect_in_background(self.cfg, log=self.log)
 
@@ -411,12 +435,16 @@ class SimCast:
             srv = stream.CaptionServer(lambda: list(self.lines), cfg.get("obs_port") or 8686, log=self.log)
             if srv.start():
                 self.captions_server = srv
-        if stream.clean_channel(cfg.get("twitch_channel")) and self.chat is None:
+        want_chat = bool(cfg.get("twitch_chat", True) and stream.clean_channel(cfg.get("twitch_channel")))
+        if not want_chat and self.chat is not None:
+            self.chat.stop()
+            self.chat = None
+        if want_chat and self.chat is None:
             self.chat = stream.TwitchChat(lambda: self.config().get("twitch_channel"),
                                           lambda: "!booth" if self.config().get("twitch_only_booth") else "",
                                           log=self.log, allow_fn=assist.Moderator(self.config, log=self.log).allow)
             self.chat.start()
-        self.director.chat = self.chat if cfg.get("twitch_chat", True) else None
+        self.director.chat = self.chat
 
     # -------------------------------------------------------------- hotkeys
     def toggle_air(self):
@@ -509,12 +537,19 @@ class SimCast:
                             not self.audio.speaking(now):
                         self.status = "Demo finished"
                 else:
+                    if self._reopen:                       # a port was changed in Settings: listen on the new one
+                        self._reopen = False
+                        if active is not None:
+                            lost = (active.name, now)
+                        active, next_check = None, 0.0
+                        self._close_readers()
                     if active is None and now >= next_check:
                         next_check = now + 2.0
                         if self.readers is None:
                             self.readers = sims.available_readers(self.cfg, log=self.log)
                         active = next((r for r in self.readers if self._safe(r.connected)), None)
                         if active is None:
+                            self.source = None
                             other = self._safe(sims.unsupported_sim)
                             hint = None if other else self._safe(lambda: sims.waiting_hint(self.cfg))
                             self.status = f"{other[0]} isn't supported" if other else (hint or "Waiting for a sim...")

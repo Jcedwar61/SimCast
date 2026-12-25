@@ -1,6 +1,11 @@
-"""SimCast's AI providers: OpenAI, Google Gemini and DeepSeek through one client (their APIs all speak the OpenAI
-chat format), and Anthropic's Claude through Anthropic's own SDK (claude.py), with fallback to another provider
-that has a key, and the best model picked automatically.
+"""SimCast's AI providers: Groq, OpenRouter, OpenAI, Google Gemini and DeepSeek through one client (their APIs all
+speak the OpenAI chat format), and Anthropic's Claude through Anthropic's own SDK (claude.py), with fallback to
+another provider that has a key, and the best model picked automatically.
+
+Free first: Groq, Gemini and OpenRouter have a free tier (a free key, no card). With 'ai_free_first' on (the
+default) they answer before any paid key does, on models the free tier includes. A free tier has small limits, so
+when a model says it's had enough it's left alone for as long as it asks and the next one takes over: another free
+model, another free provider, then a paid key. With only paid keys, or with the setting off, nothing changes.
 
 The provider code comes from SimCoach (same author, same PolyForm Noncommercial licence); SimCast doesn't need SimCoach installed.
 Automatic models: when a key is added, SimCast asks the provider which models the key can use (in the
@@ -25,7 +30,14 @@ AUTO = "auto"
 OPENAI_MODELS = ["gpt-6-luna", "gpt-6.1-terra", "gpt-5.6-luna"]
 
 
-GEMINI_MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview", "gemini-flash-latest"]
+GEMINI_MODELS = ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-helium", "gemini-4-hydrogen", "gemini-3.1-pro-preview",
+                 "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-latest"]
+
+
+GROQ_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
+
+
+OPENROUTER_MODELS = ["openrouter/free"]            # OpenRouter's own pick of whichever free model is up
 
 
 DEEPSEEK_MODELS = ["deepseek-chat", "deepseek-flash", "deepseek-v4-pro", "deepseek-reasoner"]
@@ -54,7 +66,30 @@ AI_PROVIDERS = OrderedDict((
     ("anthropic", {"name": "Claude", "label": "Anthropic Claude", "base_url": None, "env": "ANTHROPIC_API_KEY",
                    "models": CLAUDE_MODELS, "key_url": "https://platform.claude.com/settings/keys",
                    "tokens": "max_tokens", "extra": {}}),
+    ("groq", {"name": "Groq", "label": "Groq (free)", "base_url": "https://api.groq.com/openai/v1",
+              "env": "GROQ_API_KEY", "models": GROQ_MODELS, "key_url": "https://console.groq.com/keys",
+              "tokens": "max_completion_tokens", "extra": {"reasoning_effort": "low"}}),
+    ("openrouter", {"name": "OpenRouter", "label": "OpenRouter (free models)",
+                    "base_url": "https://openrouter.ai/api/v1", "env": "OPENROUTER_API_KEY",
+                    "models": OPENROUTER_MODELS, "key_url": "https://openrouter.ai/keys", "tokens": "max_tokens",
+                    "extra": {"reasoning": {"effort": "low", "exclude": True}}}),
 ))
+
+# The free tiers, checked against each provider's own pages in December 2026. Which one goes first depends on the
+# job: Groq answers in about a second, so it takes the reactions; Gemini writes better, so it takes the
+# conversations and the write-ups. Using both also spreads the load over two sets of limits.
+FREE_REACT = ("groq", "gemini", "openrouter")
+FREE_CONVO = ("gemini", "groq", "openrouter")
+FREE_MODELS = {        # best first, for each job; Gemini's Pro, Neon and Carbon models aren't on its free tier
+    "groq": {"react": GROQ_MODELS, "convo": GROQ_MODELS},
+    "openrouter": {"react": OPENROUTER_MODELS, "convo": OPENROUTER_MODELS},
+    "gemini": {"react": ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-helium",
+                         "gemini-4-hydrogen", "gemini-3.1-flash-lite"],
+               "convo": ["gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash",
+                         "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]},
+}
+ALWAYS_FREE = ("groq", "openrouter")               # only their free models are used, whatever the setting says
+FREE_TRIES = 4                                     # free models of one provider tried for one request
 
 
 _OPENAI_CLIENTS = {}
@@ -68,28 +103,139 @@ class OpenAIReplyError(RuntimeError):
     """The AI answered, but with nothing usable (empty, cut off, refused or filtered). The message is speakable."""
 
 
+def free_first(cfg):
+    return bool((cfg or {}).get("ai_free_first", True))
+
+
+def is_free(cfg, p):
+    """Would this provider answer for free (on its free tier), with the model that's set? Gemini's key also works on
+    a paid project, and its Pro models are paid only: one of those picked by hand counts as paid."""
+    if p in ALWAYS_FREE:
+        return True
+    if p != "gemini" or not free_first(cfg):
+        return False
+    picked = ((cfg or {}).get("gemini_model") or AUTO).strip()
+    return picked == AUTO or picked in FREE_MODELS["gemini"]["react"] or "flash" in picked
+
+
 def ai_provider(cfg):
-    p = (cfg or {}).get("ai_provider") or "openai"
-    return p if p in AI_PROVIDERS else "openai"
+    """The main provider: a free one with a key (when free AI goes first), else the one picked in Settings, else
+    whichever has a key."""
+    cfg = cfg or {}
+    if cfg.get("_main") in AI_PROVIDERS:                # chosen for this job already (convo_cfg, assist_cfg)
+        return cfg["_main"]
+    p = cfg.get("ai_provider") or "openai"
+    p = p if p in AI_PROVIDERS else "openai"
+    if free_first(cfg):
+        free = next((f for f in (p,) + FREE_REACT if is_free(cfg, f) and ai_key(cfg, f)), None)
+        if free:
+            return free
+    if ai_key(cfg, p):
+        return p
+    return next((x for x in AI_PROVIDERS if ai_key(cfg, x)), p)
 
 
 def ai_key(cfg, provider=None):
     p = provider or ai_provider(cfg)
-    return ((cfg or {}).get(f"{p}_api_key") or os.environ.get(AI_PROVIDERS[p]["env"])
-            or "").strip()
+    return "".join(str((cfg or {}).get(f"{p}_api_key") or os.environ.get(AI_PROVIDERS[p]["env"]) or "").split())
 
 
 def ai_model(cfg, provider=None):
     """The model to use: the one picked in Settings, or (the default) the best one this key can use."""
     p = provider or ai_provider(cfg)
+    return _picked(cfg, p) or best_model(cfg, p)
+
+
+def _picked(cfg, p):
+    """The model picked by hand in Settings, or ''."""
     chosen = ((cfg or {}).get(f"{p}_model") or "").strip()
-    return chosen if chosen and chosen != AUTO else best_model(cfg, p)
+    return "" if chosen == AUTO else chosen
+
+
+def model_label(p, model):
+    """'Groq gpt-oss-120b': the provider and the model's own name, without its maker."""
+    return f"{AI_PROVIDERS[p]['name']} {str(model).split('/')[-1]}"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Who's asked, and in what order. A model that says it's rate limited, out of credit, down or gone rests for a
+# while, so the next request goes straight to one that can answer.
+
+_REST: dict = {}                # (provider, key fingerprint, model) -> (rested until, how many times in a row)
+_REST_LOCK = threading.Lock()
+_LAST = threading.local()       # .label: who wrote the last reply on this thread
+_clock = time.monotonic
+
+
+def _retry_after(e):
+    """Seconds the provider asked us to wait, or None."""
+    try:
+        v = e.response.headers.get("retry-after")
+        if v:
+            return max(1.0, float(v))
+    except Exception:
+        pass
+    m = re.search(r"retryDelay['\"]?\s*:\s*['\"]?([\d.]+)s|(?:try again|retry) in ([\d.]+) ?s", str(e))
+    return max(1.0, float(m.group(1) or m.group(2))) if m else None
+
+
+def _rest(cfg, p, model, e):
+    """This model can't answer now: leave it alone for a while."""
+    k = (p, _fp(ai_key(cfg, p)), model)
+    with _REST_LOCK:
+        n = _REST.get(k, (0, 0))[1] + 1
+        wait = _retry_after(e)
+        if wait is None:
+            wait = 600.0 if _out_of_credit(e) or _status(e) in (401, 403, 404) else min(900.0, 30.0 * 2 ** min(n, 5))
+        _REST[k] = (_clock() + min(wait, 3600.0), n)
+
+
+def _answered(cfg, p, model):
+    with _REST_LOCK:
+        _REST.pop((p, _fp(ai_key(cfg, p)), model), None)
+    _LAST.label = model_label(p, model)
+
+
+def last_label():
+    """'Gemini gemini-3.8-flash': who wrote the last reply on this thread ('' before the first)."""
+    return getattr(_LAST, "label", "")
+
+
+def _models_for(cfg, p):
+    """The models to try with this provider: one, or (on a free tier) a few, since each has its own limits."""
+    picked = _picked(cfg, p)
+    if picked:
+        return [picked]
+    if is_free(cfg, p):
+        return free_models(cfg, p, (cfg or {}).get("_purpose"))[:FREE_TRIES]
+    return [best_model(cfg, p)]
+
+
+def route(cfg):
+    """[(provider, model)] to try for a request, in order: the main provider, then (with 'ai_fallback' on) the
+    others that have a key, free ones first when that's the setting. Resting models are left out, unless nothing
+    else is left: then the one that's ready soonest."""
+    order = [ai_provider(cfg)]
+    if cfg.get("ai_fallback", True):
+        free = [p for p in (FREE_CONVO if cfg.get("_purpose") == "convo" else FREE_REACT) if is_free(cfg, p)]
+        rest = [p for p in AI_PROVIDERS if p not in free]
+        pick = cfg.get("ai_provider")
+        rest.sort(key=lambda p: p != pick)               # the paid one picked in Settings before the other paid ones
+        for p in (free + rest if free_first(cfg) else rest + free):
+            if p not in order and ai_key(cfg, p):
+                order.append(p)
+    every = [(p, m) for p in order for m in _models_for(cfg, p)]
+    now = _clock()
+    with _REST_LOCK:
+        until = {pm: _REST.get((pm[0], _fp(ai_key(cfg, pm[0])), pm[1]), (0, 0))[0] for pm in every}
+    awake = [pm for pm in every if until[pm] <= now]
+    return awake or [min(every, key=lambda pm: until[pm])]
 
 
 def ai_label(cfg, provider=None):
-    """'Gemini gemini-3.5-flash': who answers, for the radio screen and setup sheets."""
+    """'Gemini gemini-3.6-flash': who answers, for the window."""
     p = provider or ai_provider(cfg)
-    return f"{AI_PROVIDERS[p]['name']} {ai_model(cfg, p)}"
+    return model_label(p, ai_model(cfg, p))
 
 
 def openai_client(key, base_url=None):
@@ -125,17 +271,35 @@ def _mct_unsupported(exc):
     return bool(_RE_UNSUPPORTED_MCT.search(text))
 
 
-def openai_chat(key, model, messages, max_tokens=300, timeout=20.0, provider="openai"):
+_RE_THINK = re.compile(r"^\s*<think>.*?(?:</think>|\Z)\s*", re.DOTALL)
+
+
+def _no_think(text):
+    """An open model's reply without the thinking some of them put in front of it."""
+    return _RE_THINK.sub("", text or "").strip()
+
+
+def _drop_refused(e, extra, provider, model):
+    """A bad request about an optional tuning parameter: drop it (for this model from now on). False: it wasn't."""
+    bad = next((k for k in extra if re.search(rf"\b{re.escape(k)}\b", str(e))), None)
+    if bad is None:
+        return False
+    extra.pop(bad)
+    _NO_PARAM.add((provider, model, bad))
+    return True
+
+
+def openai_chat(key, model, messages, max_tokens=300, timeout=20.0, provider="openai", retries=1):
     """Chat completion text from any provider in AI_PROVIDERS. max_completion_tokens counts a reasoning model's
     thinking too, so a small budget can come back empty or cut off: that is retried once with a bigger budget,
     then raised as OpenAIReplyError (never returned as '' or as half a sentence to be spoken)."""
     if provider == "anthropic":
         from . import claude
-        return claude.chat(key, model, messages, max_tokens=max_tokens, timeout=timeout)
+        return claude.chat(key, model, messages, max_tokens=max_tokens, timeout=timeout, retries=retries)
     import openai
     spec = AI_PROVIDERS.get(provider) or AI_PROVIDERS["openai"]
     name = spec["name"]
-    client = openai_client(key, spec["base_url"]).with_options(timeout=timeout)
+    client = openai_client(key, spec["base_url"]).with_options(timeout=timeout, max_retries=retries)
     kw = {"model": model, "messages": messages}
     extra = {k: v for k, v in spec["extra"].items() if (provider, model, k) not in _NO_PARAM}
     param = [spec["tokens"]]
@@ -149,12 +313,8 @@ def openai_chat(key, model, messages, max_tokens=300, timeout=20.0, provider="op
                 if param[0] == "max_completion_tokens" and _mct_unsupported(e):
                     param[0] = "max_tokens"
                     continue
-                # An optional tuning parameter this model doesn't take: drop it and ask again.
-                bad = next((k for k in extra if re.search(rf"\b{re.escape(k)}\b", str(e))), None)
-                if bad is None:
+                if not _drop_refused(e, extra, provider, model):
                     raise
-                extra.pop(bad)
-                _NO_PARAM.add((provider, model, bad))
 
     budgets = (max_tokens, max(1024, max_tokens * 4))
     for attempt, budget in enumerate(budgets):
@@ -167,7 +327,7 @@ def openai_chat(key, model, messages, max_tokens=300, timeout=20.0, provider="op
             raise OpenAIReplyError(f"{name} declined to answer that one.")
         if choice.finish_reason == "content_filter":
             raise OpenAIReplyError(f"{name} filtered that answer. Try asking it another way.")
-        text = (msg.content or "").strip()
+        text = _no_think(msg.content)
         try:                                                  # for the cost estimate in Settings > AI
             from .usage import METER, estimate_tokens
             u = getattr(r, "usage", None)
@@ -185,10 +345,23 @@ def openai_chat(key, model, messages, max_tokens=300, timeout=20.0, provider="op
                                if cut else f"{name} sent an empty answer. Try again.")
 
 
+def _status(e):
+    return getattr(e, "status_code", None)
+
+
+def _out_of_credit(e):
+    """The account has no money left: every provider says it differently (402, or 400/429 with the reason in words)."""
+    if _status(e) == 402:
+        return True
+    msg = str(e).lower()
+    return _status(e) in (400, 403, 429) and any(x in msg for x in ("credit balance", "insufficient balance", "insufficient_quota",
+                                                                    "billing_error", "billing_hard_limit"))
+
+
 def _ai_transient(e):
-    """A failure worth retrying on another provider: network, timeout, rate limit or a server-side error."""
+    """A failure worth retrying on another provider: network, timeout, rate limit, no credit or a server-side error."""
     from . import claude
-    if claude.transient(e):
+    if _out_of_credit(e) or claude.transient(e):
         return True
     try:
         import openai
@@ -197,25 +370,42 @@ def _ai_transient(e):
     return isinstance(e, (openai.APIConnectionError, openai.RateLimitError, openai.InternalServerError))
 
 
-def ai_chat_ex(cfg, messages, max_tokens=300, timeout=20.0):
-    """(reply, 'Provider model') from the chosen provider. With 'ai_fallback' on, a network, rate-limit or
-    server failure moves on to the other providers that have a key, so the radio keeps working. A failure
-    carries .ai_provider (the provider that failed last) so the spoken explanation names the right one."""
-    primary = ai_provider(cfg)
-    order = [primary]
-    if cfg.get("ai_fallback", True):
-        order += [p for p in AI_PROVIDERS if p != primary and ai_key(cfg, p)]
-    for i, p in enumerate(order):
+def _moves_on(e, free):
+    """Should the next model or provider be asked? A free model gets less patience: whatever it trips over (too long
+    a request for its limits, a model that's been withdrawn, an empty answer, a bad key), another one can answer."""
+    return _ai_transient(e) or (free and (isinstance(e, OpenAIReplyError) or _status(e) in (400, 401, 403, 404, 413)))
+
+
+def _ask(cfg, one, timeout):
+    """Try route(cfg) in turn: one(provider, model, timeout, retries) -> reply. The whole search gets twice the time
+    one request does: past that the moment has gone. A failure carries .ai_provider (who failed last), so the
+    explanation names the right one."""
+    todo, end = route(cfg), _clock() + 2 * timeout
+    for i, (p, model) in enumerate(todo):
+        free, last = is_free(cfg, p), i == len(todo) - 1
         try:
-            return openai_chat(ai_key(cfg, p), ai_model(cfg, p), messages, max_tokens=max_tokens,
-                               timeout=timeout, provider=p), ai_label(cfg, p)
+            left = max(2.0, min(timeout, end - _clock()))
+            text = one(p, model, left, 0 if free or not last else 1)    # with someone else to ask, don't ask twice
+            _answered(cfg, p, model)
+            return text
         except Exception as e:
             try:
                 e.ai_provider = p
             except Exception:
                 pass
-            if i == len(order) - 1 or not _ai_transient(e):
+            if not _moves_on(e, free):
                 raise
+            _rest(cfg, p, model, e)
+            if last or _clock() > end - 1.0 or getattr(e, "ai_partial", False):
+                raise
+
+
+def ai_chat_ex(cfg, messages, max_tokens=300, timeout=20.0):
+    """(reply, 'Provider model') from the main provider. With 'ai_fallback' on, a network, rate-limit, credit or
+    server failure moves on to the other providers that have a key, so the booth keeps talking."""
+    text = _ask(cfg, lambda p, model, left, retries: openai_chat(
+        ai_key(cfg, p), model, messages, max_tokens=max_tokens, timeout=left, provider=p, retries=retries), timeout)
+    return text, last_label()
 
 
 def ai_chat(cfg, messages, max_tokens=300, timeout=20.0):
@@ -224,68 +414,92 @@ def ai_chat(cfg, messages, max_tokens=300, timeout=20.0):
 
 def ai_chat_stream(cfg, messages, on_text, max_tokens=300, timeout=20.0):
     """Like ai_chat, but the reply is streamed: on_text(piece) is called as it arrives, and the whole reply is
-    returned at the end. If streaming fails before anything has arrived, the ordinary request (with its fallback
-    to other providers) is used instead."""
-    p = ai_provider(cfg)
+    returned at the end. If a provider fails before anything has arrived, the next is asked; if streaming itself is
+    what doesn't work, the ordinary request is used instead."""
     got = []
 
     def emit(piece):
         got.append(piece)
         on_text(piece)
+
+    def one(p, model, left, retries):
+        try:
+            if p == "anthropic":
+                from . import claude
+                return claude.stream(ai_key(cfg, p), model, messages, emit, max(max_tokens, 600), left, retries=retries)
+            return _openai_stream(cfg, p, model, messages, emit, max_tokens, left, retries)
+        except Exception as e:
+            if got:
+                e.ai_partial = True                  # half a reply already went out: don't ask again
+            raise
     try:
-        if p == "anthropic":
-            from . import claude
-            return claude.stream(ai_key(cfg, p), ai_model(cfg, p), messages, emit, max(max_tokens, 600), timeout)
-        return _openai_stream(cfg, p, messages, emit, max_tokens, timeout)
-    except Exception:
-        if got:
-            raise                                    # half a reply already went out: don't ask again
+        return _ask(cfg, one, timeout)
+    except Exception as e:
+        if got or _ai_transient(e):
+            raise
         text = ai_chat(cfg, messages, max_tokens, timeout)
         on_text(text)
         return text
 
 
-def _openai_stream(cfg, p, messages, emit, max_tokens, timeout):
+def _openai_stream(cfg, p, model, messages, emit, max_tokens, timeout, retries=1):
     import openai
     spec = AI_PROVIDERS[p]
-    model = ai_model(cfg, p)
-    got = []
-    client = openai_client(ai_key(cfg, p), spec["base_url"]).with_options(timeout=timeout)
-    extra = {k: v for k, v in spec["extra"].items() if (p, model, k) not in _NO_PARAM}
+    client = openai_client(ai_key(cfg, p), spec["base_url"]).with_options(timeout=timeout, max_retries=retries)
+    # stream_options: the last piece carries the token count, for the cost estimate
+    extra = {k: v for k, v in dict(spec["extra"], stream_options={"include_usage": True}).items()
+             if (p, model, k) not in _NO_PARAM}
     kw = {"model": model, "messages": messages, "stream": True, spec["tokens"]: max(max_tokens, 600)}
-    if extra:
-        kw["extra_body"] = extra
-    try:
-        stream = client.chat.completions.create(**kw)
-    except openai.BadRequestError as e:
-        if spec["tokens"] == "max_completion_tokens" and _mct_unsupported(e):
-            kw["max_tokens"] = kw.pop("max_completion_tokens")
-        bad = next((k for k in extra if re.search(rf"\b{re.escape(k)}\b", str(e))), None)
-        if bad:
-            _NO_PARAM.add((p, model, bad))
-            extra.pop(bad)
-            kw["extra_body"] = extra
-        stream = client.chat.completions.create(**kw)
+    while True:
+        try:
+            stream = client.chat.completions.create(**kw, **({"extra_body": extra} if extra else {}))
+            break
+        except openai.BadRequestError as e:
+            if "max_completion_tokens" in kw and _mct_unsupported(e):
+                kw["max_tokens"] = kw.pop("max_completion_tokens")
+            elif not _drop_refused(e, extra, p, model):
+                raise
+    got, usage, held = [], None, ""
+    thinking = None                                       # None: not known yet, True: inside <think>, False: the reply
+    end = time.monotonic() + 2 * timeout                  # a stream that trickles never trips the request's timeout
     for chunk in stream:
+        usage = getattr(chunk, "usage", None) or usage
+        if time.monotonic() > end:
+            raise OpenAIReplyError(f"{spec['name']} is answering too slowly.")
         if not chunk.choices:
             continue
         piece = getattr(chunk.choices[0].delta, "content", None)
-        if piece:
-            got.append(piece)
-            emit(piece)
+        if not piece:
+            continue
+        if thinking is not False:
+            held += piece
+            lead = held.lstrip()
+            if thinking is None and not "<think>".startswith(lead[:7]):
+                thinking, piece = False, held
+            elif lead.startswith("<think>") and "</think>" in lead:
+                thinking, piece = False, lead.split("</think>", 1)[1]
+            else:
+                thinking = True if lead.startswith("<think>") else None
+                continue
+            if not piece:
+                continue
+        got.append(piece)
+        emit(piece)
     text = "".join(got).strip()
     if text:
         try:
             from .usage import METER, estimate_tokens
-            METER.chat(p, sum(estimate_tokens(m.get("content")) for m in messages), estimate_tokens(text))
+            METER.chat(p, getattr(usage, "prompt_tokens", None) or sum(estimate_tokens(m.get("content")) for m in messages),
+                       getattr(usage, "completion_tokens", None) or estimate_tokens(text))
         except Exception:
             pass
         return text
     raise OpenAIReplyError(f"{spec['name']} sent an empty answer.")
 
 
-CONVO_CHOICES = ("auto", "same", "openai", "gemini", "deepseek", "anthropic")
-CONVO_ORDER = ("deepseek", "gemini", "openai", "anthropic")       # Automatic: the first of these with a key, after the main one
+CONVO_CHOICES = ("auto", "same") + tuple(AI_PROVIDERS)
+CONVO_ORDER = ("deepseek", "gemini", "openai", "anthropic", "groq", "openrouter")   # Automatic: the first of these with a key,
+#                                                    after the main one (free ones first, when that's the setting)
 
 
 def convo_provider(cfg):
@@ -297,13 +511,17 @@ def convo_provider(cfg):
     if pick in AI_PROVIDERS:
         return pick if ai_key(cfg, pick) else primary
     if pick == "auto":
+        if free_first(cfg):
+            free = [p for p in FREE_CONVO if is_free(cfg, p) and ai_key(cfg, p)]
+            if free:
+                return next((p for p in free if p != primary), free[0])
         return next((p for p in CONVO_ORDER if p != primary and ai_key(cfg, p)), primary)
     return primary
 
 
 def convo_cfg(cfg):
     """The settings as the conversation booth sees them: its provider first, fallback as set."""
-    return dict(cfg, ai_provider=convo_provider(cfg))
+    return dict(cfg, _main=convo_provider(cfg))
 
 
 def convo_chat(cfg, messages, max_tokens=300, timeout=20.0):
@@ -321,6 +539,8 @@ def openai_problem(e, provider="openai"):
     provider = getattr(e, "ai_provider", None) or provider
     name = (AI_PROVIDERS.get(provider) or AI_PROVIDERS["openai"])["name"]
     msg = str(e).lower()
+    if _status(e) == 429 and (provider in ALWAYS_FREE or (provider == "gemini" and "free" in msg)):
+        return f"{name}'s free limit is used up for now. It comes back by itself."
     if isinstance(e, ValueError) and "api key" in msg:
         return f"There's no {name} API key. Check it in SimCast's Settings."
     from . import claude
@@ -341,10 +561,10 @@ def openai_problem(e, provider="openai"):
     if isinstance(e, openai.NotFoundError):
         return f"{name} couldn't find that model. Check it in SimCast's Settings."
     if isinstance(e, openai.RateLimitError):
-        if "quota" in msg or "billing" in msg or "balance" in msg:
+        if _out_of_credit(e) or "quota" in msg or "billing" in msg or "balance" in msg:
             return f"The {name} account is out of credit. Top it up, then try again."
         return f"{name} is rate limiting us. Give it a few seconds."
-    if isinstance(e, openai.APIStatusError) and getattr(e, "status_code", None) == 402:
+    if isinstance(e, openai.APIStatusError) and _out_of_credit(e):
         return f"The {name} account is out of credit. Top it up, then try again."
     if isinstance(e, openai.APIConnectionError):
         return f"Can't reach {name} right now. Check the internet connection."
@@ -378,14 +598,17 @@ PREFERRED = {
     # Best first. Live commentary wants a fast reply (a reaction is only worth saying within seconds) that still
     # writes naturally, so quick models lead and slow reasoning models come last.
     "openai": OPENAI_MODELS,
-    "gemini": ["gemini-3.5-flash", "gemini-3.1-pro-preview", "gemini-3.5-flash-lite", "gemini-flash-latest"],
+    "gemini": GEMINI_MODELS,
     "deepseek": ["deepseek-chat", "deepseek-flash", "deepseek-v4-pro", "deepseek-reasoner"],
     # Opus 5.5 at low effort for everything; Sonnet and Haiku are quicker and cheaper, picked by hand in Settings.
     "anthropic": CLAUDE_MODELS,
+    "groq": GROQ_MODELS,
+    "openrouter": OPENROUTER_MODELS,
 }
 TTS_FALLBACK = "gpt-4o-mini-tts"
 _NOT_CHAT = ("tts", "audio", "realtime", "transcribe", "whisper", "image", "dall-e", "embedding", "moderation",
              "search", "computer-use", "codex", "instruct", "davinci", "babbage", "sora")
+_NOT_OPEN_CHAT = ("guard", "safety", "compound", "orpheus", "coder", "-vl", "ocr", "rerank", "content-")   # open models that don't chat
 # OpenAI's -pro models (gpt-5.5-pro, gpt-5.4-pro-2026-03-05, ...) answer only on the Responses API: chat completions
 # gets "404 This is not a chat model". Left in, the conversation ranking (which favours "pro") picked one every time.
 _OPENAI_NOT_CHAT = re.compile(r"-pro(?:-\d{4}-\d{2}-\d{2})?$")
@@ -404,6 +627,11 @@ def _usable_chat(provider, ids_created):
     ids = {i for i, _ in ids_created}
     pref = [m for m in PREFERRED.get(provider, []) if m in ids]
     fam = {"openai": "gpt-", "gemini": "gemini-", "deepseek": "deepseek-", "anthropic": "claude-"}.get(provider, "")
+    if provider in ALWAYS_FREE:                             # models from many makers: 'openai/gpt-oss-120b'
+        others = sorted(((c or 0, i) for i, c in ids_created
+                         if i not in pref and (provider != "openrouter" or i.endswith(":free"))
+                         and not any(x in i for x in _NOT_CHAT + _NOT_OPEN_CHAT)), reverse=True)
+        return (OPENROUTER_MODELS if provider == "openrouter" else pref) + [i for _, i in others]
     others = sorted(((c or 0, i) for i, c in ids_created
                      if i.startswith(fam) and i not in pref and not any(x in i for x in _NOT_CHAT)
                      and not any(i.startswith(r) for r in RETIRED_OPENAI_MODELS)
@@ -425,7 +653,9 @@ def detect_models(cfg, provider=None, timeout=10.0, log=None):
             spec = AI_PROVIDERS[p]
             client = openai_client(key, spec["base_url"]).with_options(timeout=timeout)
             items = list(client.models.list())
-            ids_created = [((getattr(m, "id", "") or "").split("/")[-1], getattr(m, "created", 0)) for m in items]
+            # Gemini says 'models/gemini-...'; on Groq and OpenRouter the maker is part of the name
+            ids_created = [(i if p in ALWAYS_FREE else i.split("/")[-1], getattr(m, "created", 0))
+                           for m in items for i in [getattr(m, "id", "") or ""]]
         tts = [i for _, i in sorted(((c or 0, i) for i, c in ids_created if "tts" in i), reverse=True)]
         found = {"chat": _usable_chat(p, ids_created), "tts": tts, "t": time.time()}
         with _DETECT_LOCK:
@@ -498,8 +728,22 @@ def rank_for(models, purpose):
     return sorted(models, key=lambda m: (penalty(m), -_version(m), models.index(m)))
 
 
+def free_models(cfg, provider, purpose=None):
+    """The provider's free models, best first for the job, as far as this key can use them."""
+    known = FREE_MODELS[provider]["convo" if purpose == "convo" else "react"]
+    d = detected(cfg, provider)
+    if not d or not d["chat"]:
+        return list(known)
+    have = [m for m in known if m in d["chat"]]
+    if provider in ALWAYS_FREE:
+        have += [m for m in d["chat"] if m not in have]
+    return have or [m for m in d["chat"] if "flash" in m] or list(known)      # Gemini's newer Flash models
+
+
 def best_model(cfg, provider, purpose=None):
     purpose = purpose or (cfg or {}).get("_purpose") or "react"
+    if is_free(dict(cfg or {}, gemini_model=AUTO), provider):
+        return free_models(cfg, provider, purpose)[0]
     d = detected(cfg, provider)
     if d and d["chat"]:
         return rank_for(d["chat"], purpose)[0]

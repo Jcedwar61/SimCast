@@ -39,6 +39,7 @@ class SoloTracker(RaceTracker):
         self.frame = None
         self._pos_seen = None
         self._pos_cand = (None, 0.0)
+        self._pit_t = -1e9
         self._ahead = self._behind = None
         self._gap_hist = []
         self._off_since = None
@@ -55,6 +56,7 @@ class SoloTracker(RaceTracker):
         f.sim_events = None
         prev_frame, self.frame = self.frame, f
         ev = super().update(f, now)
+        self.frame = f                                # (a new session cleared it)
         out = []
         for e in ev:
             if e.kind == "fastest_lap":               # with one car, the 'fastest lap' is a personal best
@@ -90,7 +92,12 @@ class SoloTracker(RaceTracker):
                 self._ahead_then = (self._ahead, self._behind)
         self._ahead = (f.car_ahead or {}).get("name") or self._ahead
         self._behind = (f.car_behind or {}).get("name") or self._behind
-        if pos == self._pos_seen or now - self._pos_cand[1] < 1.0 or f.in_pit:
+        if f.in_pit:
+            self._pit_t = now
+        if now - self._pit_t < 25.0:                         # places lost and won back in a stop aren't passes
+            self._pos_seen = pos
+            return []
+        if pos == self._pos_seen or now - self._pos_cand[1] < 1.0:
             return []
         was, self._pos_seen = self._pos_seen, pos
         ahead_then, behind_then = getattr(self, "_ahead_then", (None, None))

@@ -37,10 +37,10 @@ WUV="$(echo "$UV" | sed -E "s#^$WINEPREFIX/drive_c#C:#; s#/#\\\\#g")"
 (cd "$D" && timeout 600 xvfb-run -a "$WINE" cmd /c "cd /d $WD && $WUV run --python 3.12 sim_cast.py --test --laps 3 > C:\\simcast-test.txt 2>&1")
 cp "$WINEPREFIX/drive_c/simcast-test.txt" "$OUT/test-race.txt" 2>/dev/null
 check 'grep -q "errors: none" "$OUT/test-race.txt"' "a whole demo race runs inside Wine ($(grep -c '' "$OUT/test-race.txt" 2>/dev/null) lines)"
-# the window, for real, under Wine, with the demo race running
+# the window, for real, under Wine
 Xvfb :77 -screen 0 1280x860x24 >/dev/null 2>&1 & XPID=$!
 sleep 2
-(cd "$D" && DISPLAY=:77 timeout 120 "$WINE" cmd /c "cd /d $WD && $WUV run --python 3.12 sim_cast.py --demo --no-voice > C:\\simcast-window.txt 2>&1" &)
+(cd "$D" && DISPLAY=:77 timeout 120 "$WINE" cmd /c "cd /d $WD && $WUV run --python 3.12 sim_cast.py --no-voice > C:\\simcast-window.txt 2>&1" &)
 sleep 75
 DISPLAY=:77 import -window root "$OUT/simcast-under-wine.png" 2>/dev/null
 check '[ -s "$OUT/simcast-under-wine.png" ]' "window screenshot under Wine: $OUT/simcast-under-wine.png"

@@ -39,7 +39,7 @@ $target = $candidates | Where-Object { $_ -and (Test-Path (Join-Path $_ "SimHubW
 if (-not $target) {
     Done "SimHub wasn't found. Install SimHub first, or run this script with -SimHubDir `"<SimHub's folder>`"." 1
 }
-$target = (Resolve-Path $target).Path
+$target = (Resolve-Path $target).Path.TrimEnd('\')      # a \ before the closing quote would escape it below
 Write-Host "SimHub: $target"
 
 if ($running) { Done "Close SimHub first (right-click its icon by the clock > Exit), then run this again." 1 }
@@ -54,9 +54,9 @@ catch {
     Write-Host "SimHub's folder needs permission to change: Windows will ask."
     $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$($MyInvocation.MyCommand.Path)`"",
               "-SimHubDir", "`"$target`"")
-    try { Start-Process powershell -Verb RunAs -ArgumentList $argList -Wait }
+    try { $child = Start-Process powershell -Verb RunAs -ArgumentList $argList -Wait -PassThru }
     catch { Done "Permission wasn't given, so nothing was installed." 1 }
-    exit 0
+    exit $child.ExitCode
 }
 
 # --- copy

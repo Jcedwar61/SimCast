@@ -39,13 +39,12 @@ STYLE_NOTES = {
 TONE_LABELS = {"broadcast": "Professional", "loose": "Loose", "unhinged": "Unhinged"}
 BANTER_LABELS = {"rare": "Rarely", "normal": "Sometimes", "lots": "Whenever there's time"}
 DRIVE_LABELS = {"stream": "Stream", "driver": "Driving"}
-CONVO_LABELS = {"auto": "Automatic (a second provider with a key)", "same": "The same as above",
-                "openai": "OpenAI", "gemini": "Google Gemini", "deepseek": "DeepSeek", "anthropic": "Anthropic Claude"}
 NASCAR_LABELS = {"auto": "Automatic", "on": "On", "off": "Off"}
 PRONOUN_LABELS = {"auto": "From my name", "he": "He", "she": "She", "they": "They"}
-PROVIDERS = {"openai": "OpenAI", "gemini": "Google Gemini", "deepseek": "DeepSeek", "anthropic": "Anthropic Claude"}
-ASSIST_LABELS = {"auto": "Automatic (DeepSeek, then OpenAI)", "off": "Off", "deepseek": "DeepSeek",
-                 "openai": "OpenAI", "gemini": "Google Gemini", "anthropic": "Anthropic Claude"}
+FREE_PROVIDERS = {"groq": "Groq", "gemini": "Google Gemini", "openrouter": "OpenRouter"}      # free with a free key
+PROVIDERS = {**FREE_PROVIDERS, "openai": "OpenAI", "deepseek": "DeepSeek", "anthropic": "Anthropic Claude"}
+CONVO_LABELS = {"auto": "Automatic (a second provider with a key)", "same": "The same as above", **PROVIDERS}
+ASSIST_LABELS = {"auto": "Automatic (free ones, DeepSeek, then OpenAI)", "off": "Off", **PROVIDERS}
 
 
 def _dpi_aware():
@@ -129,13 +128,14 @@ class SimCastWindow:
         r.configure(bg=P["bg"])
         self._fonts()
         r.minsize(px(880), px(560))
+        r.report_callback_exception = lambda *exc: sys.excepthook(*exc)      # to the log: there's no console
         geo = cast.cfg.get("window")
-        r.geometry(geo if isinstance(geo, str) and "x" in geo else f"{px(1200)}x{px(780)}")
+        r.geometry(geo if geo else f"{px(1200)}x{px(780)}")
         self._style()
         self._icons()
         self._build()
         dark_titlebar(r)
-        self.last_line_t = 0.0
+        self.last_seq = 0                          # the last line shown (app.line_seq)
         self.captions = None
         self.settings_win = None
         self.update_info = None                    # the newer release on offer, if any
@@ -249,9 +249,9 @@ class SimCastWindow:
         self.tower = tk.Canvas(tw_, bg=P["panel"], highlightthickness=0, bd=0, width=px(320))
         self.tower.grid(row=1, column=0, sticky="nsew", padx=px(10), pady=(0, px(12)))
         self.tower.bind("<Configure>", lambda e: self._draw_tower(force=True))
-        self.tower.bind("<MouseWheel>", lambda e: self.tower.yview_scroll(-1 if e.delta > 0 else 1, "units"))
-        self.tower.bind("<Button-4>", lambda e: self.tower.yview_scroll(-1, "units"))
-        self.tower.bind("<Button-5>", lambda e: self.tower.yview_scroll(1, "units"))
+        self.tower.bind("<MouseWheel>", lambda e: self._tower_scroll(-1 if e.delta > 0 else 1))
+        self.tower.bind("<Button-4>", lambda e: self._tower_scroll(-1))
+        self.tower.bind("<Button-5>", lambda e: self._tower_scroll(1))
         self.tower_rows = []                       # what the tower shows: (pos, name, gap, tags) per car
         self._tower_drawn = None
         self._tower_session = None
@@ -407,6 +407,7 @@ class SimCastWindow:
             self._render(self.cast.state())
         except Exception as e:
             self.foot.configure(text=f"Display error: {e}")
+            self.cast._error("Display", e)                 # once, with where it happened, in simcast.log
         self.root.after(self.POLL_MS, self.poll)
 
     COMPACT_BELOW = 1060                           # window width (design px) under which the header goes short
@@ -476,9 +477,9 @@ class SimCastWindow:
         self._draw_tower(rows, S["session"])
         self.tower_info.configure(text=f"{len(rows)} cars" if rows else "")
 
-        new = [ln for ln in S["lines"] if ln["t"] > self.last_line_t]
+        new = [ln for ln in S["lines"] if ln["seq"] > self.last_seq]
         if new:
-            if self.last_line_t == 0.0:
+            if self.last_seq == 0:
                 self.text.configure(state="normal")
                 self.text.delete("1.0", "end")
                 self.text.configure(state="disabled")
@@ -486,7 +487,7 @@ class SimCastWindow:
             for ln in new:
                 parts += [(ln["name"], ("who_" + ln["who"], "para")), ("\t", "para"),
                           (ln["text"] + "\n", ("e%d" % ln["energy"], "para")), ("\n", "gap")]
-                self.last_line_t = ln["t"]
+                self.last_seq = ln["seq"]
             self._text_insert(parts)
             if self.captions is not None:
                 self.captions.show(new[-1])
@@ -561,6 +562,10 @@ class SimCastWindow:
             self.check_for_updates()
         self.root.after(self.UPDATE_EVERY_MS, self._update_tick)
 
+    def _tower_scroll(self, n):
+        if self.tower.yview() != (0.0, 1.0):       # every car fits: nowhere to scroll to
+            self.tower.yview_scroll(n, "units")
+
     def check_for_updates(self, manual=False):
         """Asks GitHub on a background thread; the answer comes back to the window through poll()."""
         if manual:
@@ -628,7 +633,9 @@ class SimCastWindow:
         self.cast.log(f"Update available: SimCast {info['version']} ({info['url']})")
 
     def _skip_update(self):
-        """Not now: don't offer this release again by itself (Settings > About > Check now still finds it)."""
+        """Not now: don't offer this release again by itself (Settings > About > Check now still finds it). While
+        it's downloading: don't install it."""
+        self._update_cancelled = True
         if self.update_info:
             self.cast.update_settings({"update_skip": self.update_info["tag"]})
         bar, self.update_bar = self.update_bar, None
@@ -639,7 +646,7 @@ class SimCastWindow:
         info = self.update_info
         if not info or self._updating:
             return
-        self._updating = True
+        self._updating, self._update_cancelled = True, False
         self.update_btn.configure(state="disabled")
         safe = "".join(c if c.isalnum() or c in ".-" else "_" for c in info["tag"])
         dest = os.path.join(tempfile.gettempdir(), f"SimCast-Setup-{safe}.exe")
@@ -648,6 +655,8 @@ class SimCastWindow:
             try:
                 update.download_installer(info["installer_url"], dest, info["sha256"], current=APP_VERSION,
                                           progress=lambda got, total: self._update_events.append(("progress", (got, total))))
+                if self._update_cancelled:
+                    return
                 update.start_installer(dest)
                 self._update_events.append(("progress", "run"))
             except Exception as e:
@@ -708,10 +717,35 @@ class SimCastWindow:
         self.stop.set()
         try:
             self.cast.audio.interrupt(None)
+            getattr(self.cast.audio, "close", lambda: None)()
         except Exception:
             pass
         self.root.destroy()
 
+
+
+def _screen_at(x, y):
+    """(top, height) of the monitor at this point of the desktop on Windows (Tk only knows the main one), or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Info(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                        ("dwFlags", wintypes.DWORD)]
+        user32 = ctypes.windll.user32
+        user32.MonitorFromPoint.restype = ctypes.c_void_p
+        user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+        user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        info = Info(cbSize=ctypes.sizeof(Info))
+        mon = user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 2)       # 2: the nearest one
+        if mon and user32.GetMonitorInfoW(mon, ctypes.byref(info)):
+            return info.rcMonitor.top, info.rcMonitor.bottom - info.rcMonitor.top
+    except Exception:
+        pass
+    return None
 
 
 class Captions:
@@ -769,8 +803,9 @@ class Captions:
         try:
             w.update_idletasks()
             h = max(px(110), w.winfo_reqheight())
-            x, sh = w.winfo_x(), w.winfo_screenheight()
-            y = min(self.home_y, max(0, sh - h))  # grow upwards rather than run off the bottom of the screen
+            x = w.winfo_x()
+            sy, sh = _screen_at(x + self.width // 2, self.home_y) or (0, w.winfo_screenheight())
+            y = min(self.home_y, max(sy, sy + sh - h))  # grow upwards rather than run off the bottom of the screen
             w.geometry(f"{self.width}x{h}+{x}+{y}")
         except Exception:
             pass
@@ -803,7 +838,7 @@ class SettingsWindow:
     def __init__(self, app):
         self.app = app
         cast = app.cast
-        cfg = cast.config()
+        cfg = dict(cast.cfg)                       # as saved: config() swaps in the NASCAR race's voices
         self.win = w = tk.Toplevel(app.root)
         w.title("SimCast settings")
         w.configure(bg=P["panel"])
@@ -896,14 +931,14 @@ class SettingsWindow:
         self.row(f, 21, "Real result", self.radios(f, "history_spoilers", SPOILER_LABELS, cfg), sticky="w")
         self.note(f, 22, "Historic Roster recreates real races in Assetto Corsa. The booth then knows the real one: "
                          "the event (as the race name unless you've typed one), the date, the real grid and pole, "
-                         "and whose seat you took. Real result: when they may say who really won.")
+                         "and the race-day weather. Real result: when they may say who really won.")
 
         # ---------------------------------------------------------------- Voices
         f = page("Voices")
         self.row(f, 0, "Speech", self.check(f, "tts", "The booth speaks (off: text only)", cfg, on="on", off="off"))
         self.voice_boxes = {}
-        from . import chatterbox, eleven
-        self.all_voices = VOICES + eleven.voices(cfg) + chatterbox.voices(cfg)
+        from . import eleven
+        self.all_voices = VOICES + eleven.voices(cfg)
         labels_of = {v: n for n, v in self.all_voices}
         r = 1
         for who, label in (("lead", "Lead commentator"), ("analyst", "Analyst"), ("pit", "Pit-lane reporter")):
@@ -913,7 +948,6 @@ class SettingsWindow:
             cur = cfg.get(f"{who}_voice")
             cb.set(labels_of.get(cur) or VOICE_LABEL.get(cur) or
                    ("ElevenLabs voice (add your key to list it)" if str(cur).startswith("eleven:") else
-                    "Chatterbox voice (set your server to list it)" if str(cur).startswith("chatterbox:") else
                     VOICES[0][0]))
             self.voice_boxes[who] = cb
             self.row(f, r + 1, "   voice", cb)
@@ -946,31 +980,29 @@ class SettingsWindow:
                             "each line and carry real feeling. ElevenLabs voices carry the most: each line's mood "
                             "goes in as a cue ([excited], [sighs], [laughs]...). With a key, the voices on your "
                             "ElevenLabs account appear in the lists above (reopen Settings after adding it).")
-        self.row(f, r + 8, "Chatterbox server", self.entry(f, "chatterbox_url", cfg, width=34))
-        self.row(f, r + 9, "   second server", self.entry(f, "chatterbox_url2", cfg, width=34))
-        self.note(f, r + 10, "Chatterbox: an expressive voice that runs on your own PC, free, made by your graphics "
-                             "card (or processor). Start a Chatterbox server, then type its address here, like "
-                             "localhost:8004 (the address the server prints when it starts). Its voices appear in "
-                             "the lists above (reopen Settings). Each line's mood and the size of the moment set "
-                             "how much emotion goes in. A second server is optional: the big calls go to the main "
-                             "one, the chatter in quiet spells to the second, and either takes over when the other "
-                             "is busy or off. A line that isn't ready in time is spoken by Kokoro.")
 
         # ---------------------------------------------------------------- AI
         f = page("AI")
         self.note(f, 0, "Without AI the booth calls every moment from its own lines. With a key, the two commentators "
                         "talk to each other: the analyst answers the calls, quiet spells become real conversations "
-                        "that run on for a few exchanges, every line gets its emotion, and there's a sign-off at the end. Keys stay on this PC.", span=3)
+                        "that run on for a few exchanges, every line gets its emotion, and there's a sign-off at the end. "
+                        "Groq, Google Gemini and OpenRouter are free: make a key on their site (no card needed) and "
+                        "paste it here. Add two or all three, so one takes over when another's free limit is used "
+                        "up. Keys stay on this PC.", span=3)
         self.row(f, 1, "AI commentary", self.check(f, "ai_colour", "On", cfg))
-        self.row(f, 2, "Use first", self.combo(f, "ai_provider", list(PROVIDERS), PROVIDERS, cfg))
-        self.row(f, 3, "", self.check(f, "ai_fallback", "If it's down or out of credit, use another provider with a key", cfg))
-        self.row(f, 4, "Conversations", self.combo(f, "ai_convo", list(CONVO_LABELS), CONVO_LABELS, cfg))
-        self.note(f, 5, "A second AI that writes the booth's conversations alongside the first, so the chat keeps "
-                        "flowing while the big moments are answered. Automatic uses DeepSeek (or another provider) "
-                        "when it has a key.")
+        self.row(f, 2, "Free AI", self.check(f, "ai_free_first", "Use free AI first, paid keys only as the backup", cfg))
+        self.row(f, 3, "Main AI", self.combo(f, "ai_provider", list(PROVIDERS), PROVIDERS, cfg))
+        self.row(f, 4, "", self.check(f, "ai_fallback", "If one is down or at its limit, use another provider with a "
+                                                        "key", cfg))
+        self.note(f, 5, "With free AI first, the main AI is the paid one that takes over. Off: the main AI answers, "
+                        "whatever it costs. To never pay, just don't add a paid key.")
+        self.row(f, 6, "Conversations", self.combo(f, "ai_convo", list(CONVO_LABELS), CONVO_LABELS, cfg))
+        self.note(f, 7, "A second AI that writes the booth's conversations alongside the first, so the chat keeps "
+                        "flowing while the big moments are answered. Automatic uses a free one (Gemini, then Groq), "
+                        "or else DeepSeek or another provider with a key.")
         has = cast.state()["settings"]["keys"]
         self.model_boxes = {}
-        r = 6
+        r = 8
         for p, label in PROVIDERS.items():
             self.row(f, r, f"{label} key", self.entry(f, f"{p}_api_key", cfg, show="•"),
                      ttk.Label(f, text="✓ set" if has.get(f"{p}_api_key") else "", style="Card.TLabel",
@@ -978,7 +1010,9 @@ class SettingsWindow:
             cb = ttk.Combobox(f, state="readonly", width=60)
             self._fill_models(cb, p, cfg)
             self.model_boxes[p] = cb
-            self.row(f, r + 1, "   model", cb)
+            self.row(f, r + 1, "   model", cb,
+                     Btn(f, text="Get a free key" if p in FREE_PROVIDERS else "Get a key", style="Small.TButton",
+                         command=lambda u=providers.AI_PROVIDERS[p]["key_url"]: _open_url(u)))
             r += 2
         tts = ttk.Combobox(f, state="readonly", width=44)
         self._fill_tts(tts, cfg)
@@ -1002,7 +1036,8 @@ class SettingsWindow:
         self.row(f, r + 5, "Write-ups", self.combo(f, "ai_assist", list(ASSIST_LABELS), ASSIST_LABELS, cfg))
         self.note(f, r + 6, "Jobs off the air, with time to do them well: a race report, YouTube titles, a "
                             "description and tags in each recap, and the season's storylines for the booth's memory. "
-                            "Automatic uses DeepSeek (the cheapest good writer) when it has a key, then OpenAI. "
+                            "Automatic uses a free one (Gemini, then Groq), then DeepSeek (the cheapest good writer), "
+                            "then OpenAI. "
                             "Turn each one on or off under Stream and Booth." +
                             (f" Now: {st['ai_assist']}." if st.get("ai_assist") else ""))
         keys_fr = ttk.Frame(f, style="Card.TFrame")
@@ -1137,6 +1172,7 @@ class SettingsWindow:
         x = app.root.winfo_rootx() + (app.root.winfo_width() - W) // 2
         y = max(0, min(app.root.winfo_rooty() + px(40), w.winfo_screenheight() - H - px(60)))
         w.geometry(f"{W}x{H}+{max(0, x)}+{y}")
+        self._was = self._collect()                # what everything said when it opened: Save sends the changes
 
     def _tab_changed(self):
         try:
@@ -1320,19 +1356,23 @@ class SettingsWindow:
         best = providers.best_model(cfg, p, "react")
         talk = providers.best_model(cfg, p, "convo")
         choices = providers.model_choices(cfg, p)
+        cur = cfg.get(f"{p}_model") or providers.AUTO
+        if cur != providers.AUTO and cur not in choices:
+            choices = choices + [cur]                      # picked before, and not in the provider's list now
         labels = [f"Automatic (best: {best})" if talk == best else
                   f"Automatic (reactions: {best}, conversations: {talk})"] + choices
         cb.configure(values=labels)
-        cur = cfg.get(f"{p}_model") or providers.AUTO
-        cb.set(labels[0] if cur == providers.AUTO or cur not in choices else cur)
+        cb.set(labels[0] if cur == providers.AUTO else cur)
 
     def _fill_tts(self, cb, cfg):
         d = providers.detected(cfg, "openai")
         choices = (d["tts"] if d and d["tts"] else [providers.TTS_FALLBACK])[:8]
+        cur = cfg.get("openai_tts_model") or providers.AUTO
+        if cur != providers.AUTO and cur not in choices:
+            choices = choices + [cur]
         labels = [f"Automatic (best: {providers.tts_model(dict(cfg, openai_tts_model=providers.AUTO))})"] + choices
         cb.configure(values=labels)
-        cur = cfg.get("openai_tts_model") or providers.AUTO
-        cb.set(labels[0] if cur == providers.AUTO or cur not in choices else cur)
+        cb.set(labels[0] if cur == providers.AUTO else cur)
 
     def _import(self, keys):
         self.app.cast.update_settings(keys)
@@ -1353,7 +1393,7 @@ class SettingsWindow:
         by_label = {n: v for n, v in getattr(self, "all_voices", VOICES)}
         for who, cb in self.voice_boxes.items():
             cur = self.app.cast.cfg.get(f"{who}_voice")
-            out[f"{who}_voice"] = by_label.get(cb.get(), cur if str(cur).startswith(("eleven:", "chatterbox:")) else
+            out[f"{who}_voice"] = by_label.get(cb.get(), cur if str(cur).startswith("eleven:") else
                                                 DEFAULTS[f"{who}_voice"])
         for p, cb in self.model_boxes.items():
             val = cb.get()
@@ -1368,10 +1408,17 @@ class SettingsWindow:
         out["speech_rate"] = int(round(float(out.get("speech_rate", 0))))
         return out
 
+    def _apply(self):
+        """Save what was changed in this window (and only that: a hotkey or the main window's buttons may have
+        changed other settings since it was opened)."""
+        now = self._collect()
+        self.app.cast.update_settings({k: v for k, v in now.items() if k not in self._was or v != self._was[k]})
+        self._was = now
+
     def _test_keys(self, label):
         """Settings > AI > Test keys: a tiny request to every provider with a key, in the background."""
         from . import assist
-        self.app.cast.update_settings(self._collect())
+        self._apply()
         cfg = self.app.cast.config()
         if not any(providers.ai_key(cfg, p) for p in providers.AI_PROVIDERS):
             label.configure(text="No AI key to test yet.", foreground=P["mut"])
@@ -1392,7 +1439,7 @@ class SettingsWindow:
         threading.Thread(target=work, daemon=True, name="key-test").start()
 
     def test_voice(self, who):
-        self.app.cast.update_settings(self._collect())
+        self._apply()
         cfg = self.app.cast.config()
         text = {"lead": f"Hello, I'm {cfg.get('lead_name')}, and I'll be calling the action today!",
                 "analyst": f"And I'm {cfg.get('analyst_name')}. I'll be telling you what it all means.",
@@ -1402,7 +1449,7 @@ class SettingsWindow:
             audio.preview(who, text, 2)
 
     def save(self):
-        self.app.cast.update_settings(self._collect())
+        self._apply()
         self.win.destroy()
 
 
@@ -1512,7 +1559,8 @@ def _open_url(url):
 
 def _open_path(path):
     try:
-        os.makedirs(path, exist_ok=True)
+        if not os.path.exists(path):              # a folder that isn't there yet (a file always is)
+            os.makedirs(path, exist_ok=True)
         if sys.platform == "win32":
             os.startfile(path)                    # noqa: S606 (opens the folder in Explorer)
     except Exception:

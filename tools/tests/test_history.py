@@ -22,27 +22,25 @@ def utc(ts):
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def context(written=None, track="ks_monza66", layout="", schema=1):
+def context(written=None, track="ks_monza66", layout="", schema=2):
     car = lambda i, d, t, g, p, st="Finished", **k: dict(car_index=i, driver=d, team=t, number=str(g), nation=None,
                                                          car=k.get("car"), ac_model="m", **{"class": None},
-                                                         stand_in_for=k.get("stand_in"), real_grid=g, real_pos=p,
+                                                         real_grid=g, real_pos=p,
                                                          real_status=st, real_laps=53)
     return {
         "schema": schema, "source": "Historic Roster", "app_version": "1.0.0",
         "written_utc": utc(written if written is not None else time.time()),
-        "ac": {"track": track, "layout": layout, "race_laps": 3, "sessions": ["race"], "watch": False},
+        "ac": {"track": track, "layout": layout, "race_laps": 3, "sessions": ["race"]},
         "event": {"name": "2006 Italian Grand Prix", "series": "Formula 1", "category": "F1", "year": 2006,
                   "date": "2006-09-10", "circuit": "Autodromo Nazionale Monza", "locality": "Monza",
                   "real_laps": 53, "multiclass": False, "classes": []},
         "real_conditions": {"start_local": "14:00", "start_known": True, "ambient_c": 24, "kind": "clear",
                             "night": False, "summary": "clear, 24 °C, start 14:00 local"},
-        "player": {"car_index": 0, "seat_driver": "Michael Schumacher"},
         "grid": [car(0, "Michael Schumacher", "Ferrari", 2, 1),
                  car(1, "Kimi Räikkönen", "McLaren", 1, 2),
                  car(2, "Nick Heidfeld", "BMW", 3, 8),
-                 car(3, "Fernando Alonso", "Renault", 10, None, "Engine", stand_in="Renault R26")],
+                 car(3, "Fernando Alonso", "Renault", 10, None, "Engine")],
         "not_racing": [{"driver": "Christijan Albers", "team": "MF1", "real_grid": 19, "real_pos": 17}],
-        "source_note": None,
     }
 
 
@@ -59,7 +57,6 @@ bad = context()
 bad["ac"]["layout"] = 5
 bad["event"]["series"] = ["F1"]
 bad["event"]["date"] = 20060910
-bad["player"] = []
 bad["grid"][1]["team"] = 7
 bad["grid"][2]["car"] = {"x": 1}
 bad["grid"][3]["real_grid"] = float("inf")
@@ -68,7 +65,7 @@ bad["grid"].append("not a car")
 bad["not_racing"] = {"driver": "x"}
 ctx = RaceContext.read(write(bad))
 check(ctx is not None and ctx.grid[1].team == "7" and ctx.grid[2].car is None, "malformed: odd values coerced")
-check(ctx is not None and ctx.series is None and ctx.player_index is None and ctx.not_racing == [],
+check(ctx is not None and ctx.series is None and ctx.not_racing == [],
       "malformed: wrong-typed sections ignored")
 for key, val in (("ac", []), ("event", "2006"), ("grid", {"a": 1})):
     check(RaceContext.read(write({**context(), key: val})) is not None, f"malformed: a file with a bad {key} still reads")
@@ -95,7 +92,7 @@ check(RaceContext.load("AC", "Monza", folder="monza", layout="") is None, "load:
 check(RaceContext.load("AC", "Autodromo Nazionale Monza") is not None,
       "load: without the folder, the real circuit's name matches")
 check(RaceContext.load("AC", "Spa-Francorchamps") is None, "load: without the folder, another name doesn't")
-write(context(schema=2))
+write(context(schema=3))
 check(RaceContext.load("AC", "ks_monza66") is None, "load: an unknown schema is ignored")
 with open(context_path(), "w", encoding="utf-8") as fh:
     fh.write("{ not json")
@@ -118,12 +115,8 @@ fx = RaceContext.load("AC", "monza", path=FIXTURE, now=fx_written + 60)
 check(fx is not None, "compatibility: Historic Roster's schema 1 file loads")
 check(fx is not None and fx.name == "2006 Italian Grand Prix" and fx.year == 2006 and fx.real_laps == 53,
       "compatibility: the event")
-check(fx is not None and fx.player_seat() is not None and fx.player_seat().driver == "Michael Schumacher",
-      "compatibility: the player's seat")
 check(fx is not None and len(fx.grid) == 4 and fx.winner() is not None and fx.winner().driver == "Michael Schumacher",
       "compatibility: the grid and the real winner")
-check(fx is not None and [c.driver for c in fx.grid if c.stand_in_for] == ["Fernando Alonso"],
-      "compatibility: a stand-in car")
 check(fx is not None and fx.conditions and "24" in fx.conditions, "compatibility: the real race day")
 check(fx is not None and fx.multiclass and fx.grid[0].cls == "A", "compatibility: classes")
 check(RaceContext.load("AC", "monza", path=FIXTURE, now=fx_written + 13 * 3600) is None,
@@ -139,7 +132,7 @@ check(RaceContext.load("AC", "monza", path=write(newer, os.path.join(tempfile.mk
 bare = {"schema": 1, "written_utc": "2026-11-25T19:00:00Z", "ac": {"track": "monza"}}
 bare_ctx = RaceContext.load("AC", "monza", path=write(bare, os.path.join(tempfile.mkdtemp(), "b.json")),
                             now=fx_written + 60)
-check(bare_ctx is not None and bare_ctx.grid == [] and bare_ctx.player_seat() is None and bare_ctx.winner() is None,
+check(bare_ctx is not None and bare_ctx.grid == [] and bare_ctx.winner() is None,
       "compatibility: a file with only the essentials loads")
 bare_tr = RaceTracker(log=lambda m: None, history_loader=lambda g, t, log, **k: bare_ctx)
 bare_f = sc.Frame("AC", "monza", "F1", 0, 0.0, 0.0, 1, 0, 0, 4, 7000, 0, 0, False, False, session="race")
@@ -175,9 +168,8 @@ tr = RaceTracker(log=lambda m: None)
 tr.update(frame(0.0), 0.0)
 h = tr.history
 check(h is not None and h.name == "2006 Italian Grand Prix", "tracker: the context is loaded for the session")
-check(h.entry(tr.car(0)).driver == "Michael Schumacher", "cars: the player's car is matched by index, not name")
+check(h.entry(tr.car(0)) is None, "cars: the player, under their own name, isn't taken for a real driver")
 check(h.entry(tr.car(1)).driver == "Kimi Räikkönen", "cars: an AI car is matched by index (name folded)")
-check(h.entry(tr.car(3)).stand_in_for == "Renault R26", "cars: a stand-in car keeps its real car")
 
 # SimCast.config() gives the booth the real event as the race's name ('_real_race', tested below)
 w = Writer(tr, {"_real_race": h.name}, seed=3)
@@ -185,7 +177,6 @@ intro = [ln.text for ln in w.ev_intro(Event("intro", 0.0, 50), 0.0)]
 check(any("Autodromo Nazionale Monza" in x for x in intro), f"intro: the circuit ({intro[0]})")
 check(any("2006 Italian Grand Prix" in x for x in intro), "intro: the real event, as the race's name")
 check(any("10 September 2006" in x for x in intro), "intro: the real day")
-check(any("Michael Schumacher's seat" in x and "second" in x for x in intro), f"intro: the viewer's real seat {intro}")
 w_named = Writer(tr, {"_real_race": h.name, "race_name": "My League Round 3"}, seed=3)
 check(any("My League Round 3" in ln.text for ln in w_named.ev_intro(Event("intro", 0.0, 50), 0.0)),
       "intro: a race name typed in the settings wins")
@@ -195,7 +186,7 @@ check("REAL RACE" in brief and "10 September 2006" in brief, "brief: the real ra
 check("Real pole: Kimi Räikkönen" in brief, "brief: the real pole")
 check("held back" in brief and "Real result:" not in brief, "brief: no real result before the finish")
 check("Engine" not in brief, "brief: real retirements held back too")
-check("real race: started P10; a stand-in car for the real Renault R26" in brief, "brief: a stand-in car's row")
+check("real race: started P10" in brief, "brief: a car's real grid slot in its row")
 check("Christijan Albers" in brief, "brief: real entries not on this grid")
 check("REAL RACE" in ai_mod.intro_task(history=True) and "REAL RACE" not in ai_mod.intro_task(),
       "AI tasks: the intro brings the real race in only when there is one")

@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 
 from . import acc_broadcast
 from .sims import WRC_CHANNELS, WRC_PORT, _documents_dir
@@ -115,7 +116,7 @@ def _udp_tag(path):
         with open(path, encoding="utf-8") as fh:
             m = _DR2_UDP.search(fh.read())
         return m.group(0) if m else None
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 
@@ -218,12 +219,15 @@ def install_crewchiefex(ac_dir, log=print, source=None):
     src = source or crewchiefex_source()
     if not src:
         return False
-    try:
-        import shutil
-        shutil.copytree(src, dst)
+    tmp = dst + ".simcast-tmp"                               # renamed when it's all there: half a copy would stay
+    try:                                                     # half a copy for good
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.copytree(src, tmp)
+        os.replace(tmp, dst)
         log("Assetto Corsa: installed the CrewChiefEx app from CrewChief (the whole grid).")
         return True
     except Exception as e:
+        shutil.rmtree(tmp, ignore_errors=True)
         log(f"Assetto Corsa: couldn't install the CrewChiefEx app from CrewChief ({e}). Run CrewChief once with "
             "Assetto Corsa selected and it installs it.")
         return False
@@ -241,7 +245,10 @@ def setup_crewchiefex(documents, ac_dir, log=print, source=None):
     if not os.path.isdir(os.path.dirname(path)):
         return False
     try:
-        text = open(path, encoding="utf-8", errors="ignore").read() if os.path.exists(path) else ""
+        text = ""
+        if os.path.exists(path):                             # surrogateescape: bytes that aren't UTF-8 (an app's
+            with open(path, encoding="utf-8", errors="surrogateescape") as fh:     # accented name) go back as they were
+                text = fh.read()
         m = re.search(r"^\[CREWCHIEFEX\]\s*$(.*?)(?=^\[|\Z)", text, re.M | re.S | re.I)
         if m:
             body = m.group(1)
@@ -252,7 +259,7 @@ def setup_crewchiefex(documents, ac_dir, log=print, source=None):
         else:
             text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + "[CREWCHIEFEX]\nACTIVE=1\n"
         _backup(path)
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", errors="surrogateescape") as fh:
             fh.write(text)
         log("Assetto Corsa: switched on the CrewChiefEx app (the whole grid). Restart AC if it's running.")
         return True

@@ -20,6 +20,7 @@ and not sent to that model after that.
 from __future__ import annotations
 
 import re
+import sys
 import threading
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -154,9 +155,9 @@ def _send(fn, kw):
                 raise
 
 
-def chat(key, model, messages, max_tokens=300, timeout=20.0):
+def chat(key, model, messages, max_tokens=300, timeout=20.0, retries=1):
     """The reply's text (raises OpenAIReplyError when there's nothing speakable, SDK errors as they come)."""
-    c = client(key).with_options(timeout=timeout)
+    c = client(key).with_options(timeout=timeout, max_retries=retries)
     kw = request(model, messages, max_tokens)
     msg = _send(c.beta.messages.create, kw)
     text = _reply_text(msg)
@@ -164,10 +165,10 @@ def chat(key, model, messages, max_tokens=300, timeout=20.0):
     return _check(msg, text)
 
 
-def stream(key, model, messages, on_text, max_tokens=600, timeout=20.0):
+def stream(key, model, messages, on_text, max_tokens=600, timeout=20.0, retries=1):
     """Like chat(), with on_text(piece) called as the reply arrives; the whole reply is returned at the end."""
     import anthropic
-    c = client(key).with_options(timeout=timeout)
+    c = client(key).with_options(timeout=timeout, max_retries=retries)
     kw = request(model, messages, max_tokens)
     while True:
         try:
@@ -200,6 +201,8 @@ def list_models(key, timeout=10.0):
 
 def transient(e):
     """Network, timeout, rate limit, overload or a server-side failure: worth trying another provider."""
+    if "anthropic" not in sys.modules:                 # never used, so not its error (and it takes a second to load)
+        return False
     try:
         import anthropic
     except Exception:
@@ -211,6 +214,8 @@ def transient(e):
 
 def problem(e):
     """A short spoken explanation of a failure from the anthropic SDK, or None if it isn't one of its errors."""
+    if "anthropic" not in sys.modules:
+        return None
     try:
         import anthropic
     except Exception:

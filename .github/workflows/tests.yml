@@ -1,5 +1,5 @@
 # Runs SimCast's tests (tools/run_tests.sh --gui: pyflakes, the --test demo race, test_simcast, test_history,
-# test_simhub, the release notes and the real window under Xvfb) on every pull request and push to main, and from the
+# test_simhub, test_free_ai, test_regressions, the release notes and the real window under Xvfb) on every pull request and push to main, and from the
 # Release workflow before anything is published.
 name: Tests
 

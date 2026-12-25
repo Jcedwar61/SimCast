@@ -98,25 +98,34 @@ Without AI, the booth calls every moment from its own lines, instantly. With an 
 The AI gets the live standings, gaps, lap times, battles and recent events, and strict rules: only facts from the data, nothing invented, no repeats.
 
 ## Keys
-Settings > AI: add a key for OpenAI, Google Gemini, DeepSeek or Anthropic Claude (or more than one). Keys stay on your PC (in %APPDATA%\\SimCast\\config.json) and are never shown again. Get one at:
-- OpenAI: platform.openai.com/api-keys
+Settings > AI: add a key for one provider or more. Keys stay on your PC (in %APPDATA%\\SimCast\\config.json) and are never shown again.
+Free (make an account, no card needed):
+- Groq: console.groq.com/keys
 - Google Gemini: aistudio.google.com/apikey
+- OpenRouter: openrouter.ai/keys
+Paid:
+- OpenAI: platform.openai.com/api-keys
 - DeepSeek: platform.deepseek.com/api_keys
 - Anthropic Claude: platform.claude.com/settings/keys
 Have SimCoach? "Copy keys from SimCoach" copies them over (SimCast doesn't need SimCoach otherwise).
+
+## Free AI first
+Free tiers have limits: so many requests a minute and a day. Add two or three free keys and SimCast shares the work: Groq answers the big moments (it's the quickest), Gemini writes the conversations and the race reports, and when one says it's had enough SimCast moves to another free model or provider and comes back to it later. A paid key is only used when no free one can answer. If they're all used up and there's no paid key, the booth calls the race from its own lines until a limit resets.
+Settings > AI > Free AI switches this off: then the Main AI answers first, whatever it costs. To be sure of never paying, don't add a paid key. (A Gemini key from a Google project with billing switched on is charged as usual.)
+What's sent is the race data, the names of the drivers and what the booth has said. Google may use what its free tier receives to improve its products, and OpenRouter's free models come from many companies with their own rules.
 
 ## Models
 Leave Model on Automatic. SimCast asks the provider which models your key can use and picks the best one for live commentary (quick replies that still read naturally). You can pick another from the list. Claude uses Claude Opus 5.5 at low effort (light thinking, so replies stay quick); Claude Sonnet 5.5 and Claude Haiku 5.5 are quicker and cheaper if you pick them. If Claude's safety check declines a request, Anthropic answers it with another Claude model in the same request. With more than one key, SimCast moves to another provider if one is down or out of credit.
 
 ## Off the air
-Your keys help away from the microphone too (Settings > AI > Write-ups; Automatic uses DeepSeek, the cheapest good writer, then OpenAI):
-- Race report: a minute after each race, the recap gets a written report of the race, three YouTube title ideas, a video description, tags and a social post, written from the result, the highlights and what the booth said. A few cents a race at most.
+Your keys help away from the microphone too (Settings > AI > Write-ups; Automatic uses a free one, then DeepSeek, the cheapest good writer, then OpenAI):
+- Race report: a minute after each race, the recap gets a written report of the race, three YouTube title ideas, a video description, tags and a social post, written from the result, the highlights and what the booth said. A few cents a race at most with a paid key.
 - Season storylines: after each remembered race, the AI reads the results in the booth's memory and writes the running stories (a winning streak, a rivalry, a driver in a slump). The booth brings them up next race.
 - Safer chat: with an OpenAI key, Twitch messages go through OpenAI's moderation check (free) before the booth sees them.
 - Test keys: one click asks every provider with a key for a one-word answer and says what's wrong with any that don't work.
 
 ## Cost
-A race of about 30 minutes makes a few dozen short requests. With OpenAI voices on as well, each spoken line is a small speech request too.
+Nothing with free keys. With paid ones: A race of about 30 minutes makes a few dozen short requests. With OpenAI voices on as well, each spoken line is a small speech request too.
 """),
     ("Settings", """
 ## Commentary
@@ -138,7 +147,7 @@ A race of about 30 minutes makes a few dozen short requests. With OpenAI voices 
 - Memory: the booth remembers your races between sessions: results, wins and streaks, contact and lead changes between drivers, and each commentator's prediction record. Two drivers with history meet again and the booth brings it up. Forget clears it. It lives in %APPDATA%\\SimCast\\memory.json. Season storylines: with an AI key, the AI writes the season's running stories from those results after each race, and the booth brings them up.
 - League roster: a spreadsheet (CSV) with a row per driver: Driver, Number, Team, Pronouns, Sponsors (separated by ;) and Say as (how to say the name). What it says wins over every guess, and the booth gets "the number 12 Porsche" and the team names. Make one starts a roster with the drivers on track; it's read again whenever you save it.
 - Race name: what the booth calls this race, e.g. 2026 Las Vegas Grand Prix. They welcome you to it by name, call the winner of it, and bring it up now and then; the recap is named after it too. Change it before each event; empty just uses the track.
-- Real races: when Historic Roster (a race launcher for Assetto Corsa) starts a recreation of a real race, the booth knows the real one: the event's name (used as the race name unless you've typed one), the date, the real grid and pole, the race-day weather and whose seat you took. Real result: when the booth may say who really won and who retired. After the finish (the default) keeps it for the wrap-up; Any time lets them talk about it during the race; Never keeps it out.
+- Real races: when Historic Roster (a race launcher for Assetto Corsa) starts a recreation of a real race, the booth knows the real one: the event's name (used as the race name unless you've typed one), the date, the real grid and pole, and the race-day weather. Real result: when the booth may say who really won and who retired. After the finish (the default) keeps it for the wrap-up; Any time lets them talk about it during the race; Never keeps it out.
 - NASCAR mode: the default. Automatic gives stock cars and ovals the NASCAR broadcast; On gives it to every race, Off to none. The NASCAR button in the main window overrides it for one race. Stages end on lap: the laps the stage breaks come on, e.g. 60, 185 (the final stage runs to the flag). Empty: about 30% and 60% of a race of 20 laps or more; off: no stages. American voices: the lead, analyst and pit reporter switch to American Microsoft voices for NASCAR races, except any you've changed yourself.
 - Sponsors: the race's title sponsor, your own sponsors, and other drivers' (Name: sponsor, sponsor; separated by semicolons). Make up sponsors gives everyone else fictional backers. The booth works them in now and then, the way TV booths do.
 
@@ -148,7 +157,7 @@ Names and voices of the three commentators, Play on (the sound device), Volume a
 Emotion depends on the voice. The free voices (Microsoft, Google, Kokoro) can only change pace, pitch and volume, so "angry" mostly sounds faster and louder. OpenAI voices are told how to say each line and carry real feeling. ElevenLabs voices carry the most: add your ElevenLabs key in Settings > Voices and the voices on your account appear in the lists; each line's mood goes in as an emotion cue ([excited], [sighs], [laughs]), and the louder the booth's personality, the looser the voice gets.
 
 ## AI
-AI commentary on or off, the provider to use first, keys, and the model. Automatic is best: it picks for each job, the quickest good model for reactions to big moments (they have seconds to arrive) and the strongest writer for conversations (they're fetched ahead of time). Cost rates: SimCast counts the tokens and voice characters each race uses and shows a rough cost under the keys (and in the recap), with a 30-minute estimate at the current rate. The default rates may be out of date; type your own as "openai 2/8, deepseek 0.3/1.2, elevenlabs 40" (dollars per million tokens in/out, or per million characters for voices). Conversations: a second AI (DeepSeek, Gemini, OpenAI or Claude) that writes the booth's conversations alongside the first, so the chat keeps flowing while big moments are answered; Automatic uses DeepSeek, or another provider, when it has a key. Write-ups: the provider for the jobs off the air (race reports, season storylines); Off turns them off. Test keys checks every key you've added.
+AI commentary on or off, free AI first or not, the main AI, keys, and the model. Automatic is best: it picks for each job, the quickest good model for reactions to big moments (they have seconds to arrive) and the strongest writer for conversations (they're fetched ahead of time). Cost rates: SimCast counts the tokens and voice characters each race uses and shows a rough cost under the keys (and in the recap), with a 30-minute estimate at the current rate. The default rates may be out of date; type your own as "openai 2/8, deepseek 0.3/1.2, elevenlabs 40" (dollars per million tokens in/out, or per million characters for voices). Conversations: a second AI that writes the booth's conversations alongside the first, so the chat keeps flowing while big moments are answered; Automatic uses a free one, or else DeepSeek or another provider, when it has a key. Write-ups: the provider for the jobs off the air (race reports, season storylines); Off turns them off. Test keys checks every key you've added.
 
 ## Sims
 - Set up games automatically (EA WRC, DiRT Rally 2.0, ACC).

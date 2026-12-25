@@ -1,7 +1,7 @@
 """The AI off the air: jobs that help around the broadcast rather than speak in it.
 
 The booth (ai.py) talks live and has seconds to answer. These jobs have time, so they go to the strongest writer
-for the money: DeepSeek first when it has a key (it writes well and costs a fraction), then OpenAI, then Gemini,
+for the money: a free one first when it has a key (Gemini, Groq), then DeepSeek (it writes well and costs a fraction), then OpenAI,
 with the usual fallback to another provider if one is down. Settings > AI > Write-ups picks a provider or turns
 them off.
 
@@ -24,8 +24,8 @@ import time
 
 from . import providers
 
-ASSIST_CHOICES = ("auto", "off", "deepseek", "openai", "gemini", "anthropic")
-ASSIST_ORDER = ("deepseek", "openai", "gemini", "anthropic")     # Automatic: the first of these with a key
+ASSIST_CHOICES = ("auto", "off", "deepseek", "openai", "gemini", "anthropic", "groq", "openrouter")
+ASSIST_ORDER = ("deepseek", "openai", "gemini", "anthropic", "groq", "openrouter")   # Automatic: the first of these with a key
 REPORT_TIMEOUT = 90.0
 STORY_TIMEOUT = 60.0
 MAX_STORYLINES = 5
@@ -44,12 +44,16 @@ def assist_provider(cfg):
         return None
     if pick in providers.AI_PROVIDERS and providers.ai_key(cfg, pick):
         return pick
+    if providers.free_first(cfg):
+        free = next((p for p in providers.FREE_CONVO if providers.is_free(cfg, p) and providers.ai_key(cfg, p)), None)
+        if free:
+            return free
     return next((p for p in ASSIST_ORDER if providers.ai_key(cfg, p)), None)
 
 
 def assist_cfg(cfg):
     """The settings as a write-up job sees them: its provider first and the best writer that provider has."""
-    return dict(cfg, ai_provider=assist_provider(cfg) or providers.ai_provider(cfg), _purpose="convo")
+    return dict(cfg, _main=assist_provider(cfg) or providers.ai_provider(cfg), _purpose="convo")
 
 
 def assist_label(cfg):
@@ -163,7 +167,8 @@ def write_report(cfg, path, facts, chat_fn=None, log=print):
     if rep is None:
         log("Race report: the AI's answer wasn't usable; the recap is left as it was.")
         return None
-    insert_section(path, report_markdown(rep, assist_label(cfg)))
+    label = providers.last_label() if chat_fn is assist_chat else ""      # who did write it, if one was passed over
+    insert_section(path, report_markdown(rep, label or assist_label(cfg)))
     log(f"Race report added to the recap: {rep.get('headline') or path}")
     return rep
 
@@ -265,7 +270,7 @@ def test_keys(cfg, chat_fn=None):
                 chat_fn(p, key, model)
             else:
                 providers.openai_chat(key, model, [{"role": "user", "content": "Reply with the word: ready"}],
-                                      max_tokens=20, timeout=20.0, provider=p)
+                                      max_tokens=20, timeout=20.0, provider=p, retries=0)
             out[p] = (True, f"{spec['name']}: working ({model})")
         except Exception as e:
             msg = providers.openai_problem(e, p).replace(" Check it in SimCast's Settings.", "")
