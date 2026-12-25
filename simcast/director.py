@@ -50,7 +50,6 @@ class Director:
         self.wrapped = False
         self._wrap_asked = None
         self.winner_t = None
-        self.last_said_t = -1e9
         self.on_air = True
         self.convo_left, self.convo_t, self.convo_n = 0, -1e9, 0   # an AI conversation still running
         self._filler_asked = -1e9
@@ -122,7 +121,8 @@ class Director:
 
     def _end_of_race(self, now, settled=False):
         """The flag has fallen and the dust settled: the race goes into the booth's memory, once."""
-        if self._remembered or self.winner_t is None or (now - self.winner_t < 20 and not settled):
+        if self._remembered or self.winner_t is None or \
+                ((now - self.winner_t < 20 or self._still_racing(now)) and not settled):
             return
         self._remembered = True
         if self._remembering():
@@ -236,7 +236,11 @@ class Director:
                         (not self.tr.finished or e.kind in self.AFTER_FLAG)]
         if not self.pending:
             return None
-        return max(self.pending, key=lambda e: self._score(e, now))
+        best = max(self.pending, key=lambda e: self._score(e, now))
+        if best.kind in ("podium", "player_finish"):         # second home is called before third
+            home = [e for e in self.pending if e.kind in ("podium", "player_finish") and (e.data or {}).get("pos")]
+            best = min(home, key=lambda e: e.data["pos"], default=best)
+        return best
 
     # -------------------------------------------------------------- driver mode
     def driver_input(self, frame, now):
@@ -365,7 +369,6 @@ class Director:
         lines = self.writer.floor(lines)
         if not lines:
             return
-        self.last_said_t = now
         self.audio.say(lines, priority, now)
         self.writer.book(lines)                 # the floor is booked as it queues, not as it plays
 
@@ -529,8 +532,16 @@ class Director:
         if self._ask(task, 20, now, filler=True, answer=opener, max_tokens=520):
             self._filler_asked = now
 
+    def _still_racing(self, now):
+        """Are the podium places or the viewer still on their way to the flag? (Not waited for longer than a lap.)"""
+        if self.winner_t is None or now - self.winner_t > 90 or getattr(self.tr, "solo", False):
+            return False
+        cars = [self.tr.at(p) for p in (1, 2, 3)] + [self.tr.player()]
+        return any(c is not None and not (c.finished or c.gone or c.stopped or c.in_pit or c.status in ("dnf", "dsq"))
+                   for c in cars)
+
     def _wrap(self, now, idle):
-        if self.wrapped or self.winner_t is None or now - self.winner_t < 25 or idle < 3:
+        if self.wrapped or self.winner_t is None or now - self.winner_t < 25 or idle < 3 or self._still_racing(now):
             return
         if self._wrap_asked is None and self.booth is not None and \
                 self._ask(ai_mod.wrap_task(self.writer.lead_name, self.writer.analyst_name,

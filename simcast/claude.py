@@ -165,18 +165,27 @@ def chat(key, model, messages, max_tokens=300, timeout=20.0, retries=1):
     return _check(msg, text)
 
 
-def stream(key, model, messages, on_text, max_tokens=600, timeout=20.0, retries=1):
-    """Like chat(), with on_text(piece) called as the reply arrives; the whole reply is returned at the end."""
+def stream(key, model, messages, on_text, max_tokens=600, timeout=20.0, retries=1, wait=None):
+    """Like chat(), with on_text(piece) called as the reply arrives; the whole reply is returned at the end. wait:
+    how long it may go on without a word (it can think for minutes)."""
     import anthropic
+    from .providers import Paced
     c = client(key).with_options(timeout=timeout, max_retries=retries)
     kw = request(model, messages, max_tokens)
+    msg = None
+
+    def pieces():
+        with c.beta.messages.stream(**kw) as s:
+            for piece in s.text_stream:
+                yield piece, None
+            yield "", s.get_final_message()
     while True:
         try:
-            with c.beta.messages.stream(**kw) as s:
-                for piece in s.text_stream:
-                    if piece:
-                        on_text(piece)
-                msg = s.get_final_message()
+            paced = Paced(NAME, pieces, wait or timeout, 2 * timeout)
+            for piece, msg in paced:
+                if piece:
+                    paced.flowing()
+                    on_text(piece)
             break
         except anthropic.BadRequestError as e:          # raised when the stream opens, before any text
             if not _drop_refused(e, kw):

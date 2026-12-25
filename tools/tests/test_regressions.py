@@ -168,6 +168,18 @@ au._rest.clear()
 au._synth(Line("lead", "back again", 1))
 check(au.engine_note == "", "voices: the note goes when the voice is back")
 check(not [f for f in os.listdir(au._tmp) if f.count(".") > 1], "voices: no half-made files left behind")
+au._synth_edge = lambda *a, **k: time.sleep(1.2) or fake_edge(*a, **k)
+spoken.clear()
+au.say([Line("lead", f"chat {k}", 1) for k in range(6)], 20, time.monotonic())
+time.sleep(0.2)
+au.interrupt()
+au._synth_edge = fake_edge
+t0 = time.monotonic()
+au.say([Line("lead", "Into the wall!", 3)], 90, t0)
+while not spoken and time.monotonic() - t0 < 5:
+    time.sleep(0.02)
+check(spoken and spoken[0][0] == "Into the wall!" and spoken[0][1] - t0 < 0.9,
+      f"voices: nor for a whole conversation's voices still being made ({spoken and round(spoken[0][1] - t0, 2)} s)")
 au.close()
 check(au.pool._shutdown, "voices: closing SimCast stops the voice workers")
 
@@ -194,4 +206,33 @@ chat = cast.chat = FakeChat()
 cast.update_settings({"twitch_channel": "someone", "twitch_chat": False, "simhub_link": False})
 check(chat.stopped and cast.chat is None and cast.director.chat is None, "Twitch: switched off, chat isn't read")
 check(threading.active_count() < 40 and assist.ASSIST_CHOICES[0] == "auto", "no threads left behind")
+
+# ---------------------------------------------------------------- files that can't be read are never written over
+from simcast import app as app_mod, memory, recap       # noqa: E402
+from simcast.app import DEFAULTS                         # noqa: E402
+p = os.path.join(tempfile.mkdtemp(), "config.json")
+app_mod.save_config(dict(DEFAULTS, lead_name="Bob", openai_api_key="k1"), p)
+real_open = app_mod._open_patiently
+
+
+def locked(path):
+    raise PermissionError(13, "in use")
+
+
+app_mod._open_patiently = locked
+c = app_mod.load_config(p)
+app_mod._open_patiently = real_open
+app_mod.save_config(c, p)
+check(c["lead_name"] == DEFAULTS["lead_name"] and app_mod.load_config(p + ".bad")["openai_api_key"] == "k1",
+      "settings: a file another program had open is kept when SimCast saves its own")
+p = os.path.join(tempfile.mkdtemp(), "memory.json")
+with open(p, "w", encoding="utf-8") as fh:
+    fh.write('{"races": [{"track": "Spa"}], "incid')
+memory.Memory(p, log=lambda m: None).save()
+check('"Spa"' in open(p + ".bad", encoding="utf-8").read(), "memory: a damaged file is kept")
+rc = recap.Recap(tempfile.mkdtemp())
+rc.start_t = 100.0
+rc.events = [(700.0, "final_lap", 87, "the final lap", {})]
+check(rc.chapters(600.0) == [(0.0, "Before the race"), (600.0, "Lights out"), (1200.0, recap.CHAPTER_KINDS["final_lap"])] and
+      rc.chapters(0.0)[0] == (0.0, "Lights out"), f"recap: with a stream offset the chapters point at the race ({rc.chapters(600.0)})")
 done()

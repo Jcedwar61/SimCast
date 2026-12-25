@@ -51,6 +51,18 @@ class H(BaseHTTPRequestHandler):
         asked.append((p, d["model"]))
         bodies.append(d)
         r = says.get((p, d["model"]), says.get(p, f"{p} here"))
+        if r == "hang":                                  # the line stays open, with signs of life and no answer
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream" if d.get("stream") else "application/json")
+            self.end_headers()
+            try:
+                for _ in range(60):
+                    self.wfile.write(b": still here\n\n" if d.get("stream") else b" \n")
+                    self.wfile.flush()
+                    time.sleep(0.1)
+            except OSError:
+                pass
+            return
         if isinstance(r, tuple):
             return self._send(r[0], json.dumps({"error": {"message": r[2], "code": "x"}}), r[1])
         if not d.get("stream"):
@@ -206,5 +218,29 @@ check(Meter.cost({"groq": [9e6, 9e6], "openrouter": [9e6, 9e6]}) == 0.0, "cost: 
 seen = {}
 kr = assist.test_keys(cfg("groq", "openrouter"), chat_fn=lambda p, k, m: seen.update({p: (k, m)}))
 check(set(kr) == {"groq", "openrouter"} and all(ok for ok, _ in kr.values()), "test keys: the free ones too")
+
+# ---------------------------------------------------------------- a provider that connects and then says nothing
+for stream in (True, False):
+    fresh(groq="hang", gemini="Gemini here")
+    got, t0 = [], time.monotonic()
+    c = cfg("groq", "gemini")
+    text = providers.ai_chat_stream(c, MSG, got.append, timeout=1.0) if stream else providers.ai_chat(c, MSG, timeout=1.0)
+    took = time.monotonic() - t0
+    check(text == "Gemini here" and [p for p, _ in asked] == ["groq", "gemini"] and took < 3.5,
+          f"a stalled provider (stream {stream}): asked once, then the next one answers ({asked}, {took:.1f} s)")
+    asked.clear()
+    providers.ai_chat(c, MSG, timeout=1.0)
+    check([p for p, _ in asked] == ["gemini"], f"and all its models are left alone for a while ({asked})")
+fresh(openai="hang")
+t0 = time.monotonic()
+try:
+    providers.ai_chat_stream(cfg("openai"), MSG, lambda x: None, timeout=1.0)
+    check(False, "a stalled provider with nobody else to ask: an error")
+except providers.OpenAITooSlow as e:
+    check(time.monotonic() - t0 < 3.0 and "too slowly" in str(e) and len(asked) == 1,
+          f"a stalled provider with nobody else to ask: given up in time ({time.monotonic() - t0:.1f} s, {asked})")
+from simcast.usage import parse_rates                   # noqa: E402
+check(parse_rates("openai 2.0.5/8, groq ., deepseek .3/1.2, elevenlabs 40") == {"deepseek": (0.3, 1.2), "elevenlabs": (40.0,)},
+      "cost rates: a typo is skipped, not an error that locks Settings")
 srv.shutdown()
 done()

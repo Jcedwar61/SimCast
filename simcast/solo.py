@@ -63,6 +63,10 @@ class SoloTracker(RaceTracker):
                 if e.data.get("prev") is not None:
                     out.append(Event("personal_best", e.t, 55, e.cars, {"time": e.data["time"]}, ttl=20, key=e.key))
                 continue
+            if e.kind == "quali_lap" and not (f.position == 1 and (f.cars or 0) > 1):
+                # ours is the only time we see: that doesn't make it the best one
+                out.append(Event("personal_best", e.t, 60, e.cars, {"time": e.data["time"]}, ttl=20, key=e.key))
+                continue
             if e.kind == "winner":                     # the car we follow finishing isn't 'the winner'
                 out.append(Event("player_finish", e.t, 92, e.cars, {"pos": f.position or 0, "grid": self._start_pos},
                                  ttl=40, key="pfin"))
@@ -194,7 +198,6 @@ class RallyTracker(RaceTracker):
         self.key = None
         self.frame = None
         self._run_reset()
-        self.top_speed = 0.0
 
     def _run_reset(self):
         self.running = False

@@ -120,7 +120,6 @@ class ACCBroadcast:
         self.log = log
         self.sock = None
         self.conn_id = None
-        self.connected_at = None
         self.last_rx = 0.0
         self.cars: dict = {}           # car index -> entry dict
         self.state: dict = {}          # car index -> realtime dict
@@ -203,7 +202,7 @@ class ACCBroadcast:
             cid, ok, _ro = b.take("iBB")
             err = b.string()
             if ok:
-                self.conn_id, self.connected_at = cid, time.monotonic()
+                self.conn_id = cid
                 self.log("ACC: connected to the broadcasting API")
                 self._request(REQUEST_ENTRY_LIST)
                 self._request(REQUEST_TRACK_DATA)

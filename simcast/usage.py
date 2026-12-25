@@ -21,7 +21,7 @@ def parse_rates(text):
     """'openai 2/8, deepseek 0.3/1.2, elevenlabs 40' -> {'openai': (2.0, 8.0), ..., 'elevenlabs': (40.0,)}."""
     out = {}
     for part in re.split(r"[,;\n]", str(text or "")):
-        m = re.match(r"\s*([a-z0-9\-]+)\s+([\d.]+)(?:\s*/\s*([\d.]+))?\s*$", part.strip().lower())
+        m = re.match(r"\s*([a-z0-9\-]+)\s+(\d+\.?\d*|\.\d+)(?:\s*/\s*(\d+\.?\d*|\.\d+))?\s*$", part.strip().lower())
         if m:
             vals = tuple(float(x) for x in m.groups()[1:] if x is not None)
             out[m.group(1)] = vals

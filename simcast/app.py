@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import traceback
@@ -97,11 +98,27 @@ SECRET_KEYS = ("openai_api_key", "gemini_api_key", "deepseek_api_key", "anthropi
 UDP_PORTS = ("f1_port", "dr2_port", "forza_port")
 
 
+_UNREAD = set()          # settings files that are there but couldn't be opened: copied aside before the first save
+
+
+def _open_patiently(path):
+    """Open a settings file; one that's in use for a moment (antivirus, backup, OneDrive) is waited for."""
+    for wait in (0.1, 0.2, 0.4, 0.8, None):
+        try:
+            return open(path, encoding="utf-8-sig")        # -sig: Notepad may have saved it with a byte order mark
+        except FileNotFoundError:
+            raise
+        except OSError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
 def load_config(path=None):
     path = path or CONFIG_PATH
     cfg = dict(DEFAULTS)
     try:
-        with open(path, encoding="utf-8-sig") as fh:       # -sig: Notepad may have saved it with a byte order mark
+        with _open_patiently(path) as fh:
             d = json.load(fh)
         if isinstance(d, dict):
             cfg.update({k: v for k, v in d.items() if k in DEFAULTS})
@@ -117,7 +134,9 @@ def load_config(path=None):
                 os.replace(path, path + ".bad")
                 kept = f" The old file is kept as {path}.bad."
             except OSError:
-                pass
+                _UNREAD.add(path)
+        else:
+            _UNREAD.add(path)
         msg = f"Settings unreadable ({e}); using defaults.{kept}"
         print(msg)
         file_log(msg)
@@ -177,6 +196,9 @@ def save_config(cfg, path=None):
     path = path or CONFIG_PATH
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        if path in _UNREAD and os.path.exists(path):
+            shutil.copy2(path, path + ".bad")              # (if even that fails, this save does too)
+        _UNREAD.discard(path)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({k: keystore.protect(cfg.get(k)) if k in SECRET_KEYS else cfg.get(k) for k in DEFAULTS},

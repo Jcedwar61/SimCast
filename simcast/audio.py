@@ -277,7 +277,7 @@ class BroadcastAudio(BaseAudio):
         self.link = link                                 # SimCoachLink: drop under SimCoach while it talks
         self.openai_client = openai_client
         self.q: "queue.Queue" = queue.Queue()
-        self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="tts")
+        self.pool = self._new_pool()
         self._tmp = tempfile.mkdtemp(prefix="simcast_")
         atexit.register(shutil.rmtree, self._tmp, True)
         self._gen = 0                                    # bumped by interrupt(): anything older is dropped
@@ -298,6 +298,10 @@ class BroadcastAudio(BaseAudio):
         self._kokoro_run = threading.Lock()
         threading.Thread(target=self._run, daemon=True, name="broadcast").start()
 
+    @staticmethod
+    def _new_pool():
+        return ThreadPoolExecutor(max_workers=3, thread_name_prefix="tts")
+
     # -------------------------------------------------------------- public
     def say(self, lines, priority, now):
         with self._lock:
@@ -305,8 +309,8 @@ class BroadcastAudio(BaseAudio):
             self._queued += len(lines)
             self.current_priority = max(self.current_priority, priority) if self._playing else priority
         for ln in lines:
-            fut = self.pool.submit(self._synth, ln)
             with self._lock:
+                fut = self.pool.submit(self._synth, ln)
                 self._pending = [pf for pf in self._pending if not pf[1].done()]
                 self._pending.append((gen, fut))
             self.q.put((gen, ln, priority, fut))
@@ -326,9 +330,11 @@ class BroadcastAudio(BaseAudio):
             self._gen += 1
             self._queued = 0
             # lines that won't be played: their voices needn't be made, so the cut-in's comes first
-            for _g, fut in self._pending:
-                fut.cancel()
+            busy = [fut for _g, fut in self._pending if not fut.cancel() and not fut.done()]
             self._pending = []
+            if busy:                                     # those can't be stopped: don't let the cut-in wait for them
+                self.pool.shutdown(wait=False)
+                self.pool = self._new_pool()
         try:
             import pygame
             if self._mixer and pygame.mixer.get_init():

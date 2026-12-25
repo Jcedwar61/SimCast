@@ -36,8 +36,13 @@ each other: while SimCoach's coach or crew speaks, the booth drops under them an
 * **Fewer wrong calls:** a pause no longer looks like a crash, places changed in the pits aren't overtakes, penalties
   and safety cars aren't missed between updates, stages already run aren't announced when you join a NASCAR race late,
   and a good deal of wording is put right.
+* **Formation laps, safety cars and photo finishes are called properly:** a formation lap isn't the start, nobody is
+  "fighting" or setting fastest laps behind the safety car, a pass on the line decides the winner, laps the sim doesn't
+  count aren't best laps, and the booth stays on air until the podium and your car are home.
+* **Less repetition:** in a quiet race the booth no longer says the same line about your car over and over.
 * **A slow or dead voice service doesn't hold up the booth:** a stand-in says the line within seconds, and a big
-  moment cuts in at once even while another line's voice is still being made.
+  moment cuts in at once even while another line's voice is still being made. An AI service that stalls is passed over
+  for the next one.
 * **Your settings are safer:** a settings file SimCast can't read is kept (as *config.json.bad*) instead of being
   written over, scrolling the settings page no longer changes the drop-downs, a changed F1 or Forza port works
   without a restart, and SimCast closes fully when you close it.

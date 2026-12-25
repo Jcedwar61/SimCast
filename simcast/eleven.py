@@ -104,7 +104,8 @@ def synth(cfg, voice_id, text, mood, path, timeout=8.0):
             continue
         c = cue(mood) if model in CUE_MODELS else ""
         body = {"text": f"{c} {text}".strip(), "model_id": model,
-                "voice_settings": {"stability": stab, "similarity_boost": 0.75, "style": style,
+                "voice_settings": {"stability": round(stab * 2) / 2 if model == "eleven_v3" else stab,   # (v3: 0, 0.5 or 1)
+                                   "similarity_boost": 0.75, "style": style,
                                    "use_speaker_boost": True}}
         try:
             with _req(f"{API}/text-to-speech/{voice_id}?output_format=mp3_44100_128", key, body, timeout) as resp, \

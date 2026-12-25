@@ -159,10 +159,6 @@ class NascarTracker(RaceTracker):
         self.stage = 1                              # the stage being run now
         self.stage_winners: list = []               # car id per stage completed
         self._stage_told = set()
-        self._caution_lap = None
-
-    def stage_count(self):
-        return len(self.stage_ends) + 1 if self.stage_ends else 0
 
     def most_led(self):
         if not self.laps_led:
@@ -207,7 +203,6 @@ class NascarTracker(RaceTracker):
         super()._flags(f, now, ev)
         if self.flag and not was:
             self.cautions += 1
-            self._caution_lap = self.leader_laps
             ld = self.leader()
             lucky = None
             for cid in self.order:
@@ -477,12 +472,16 @@ def _speed_ms(tr):
     return 50.0
 
 
+def car_lengths(tr, s):
+    return s * _speed_ms(tr) / CAR_LENGTH_M
+
+
 def gap_say(tr, s):
     """A gap the NASCAR way: inside a second it's car lengths ('a car length', 'four car lengths'), beyond that
     seconds ('a second and a half')."""
     if s is None or s >= 0.95:
         return _gap_words(s)
-    lengths = s * _speed_ms(tr) / CAR_LENGTH_M
+    lengths = car_lengths(tr, s)
     if lengths < 0.35:
         return "inches"
     if lengths < 0.75:
@@ -670,8 +669,7 @@ def ev_battle(w, e, now):
         f"Here comes {bn}! Right on the back bumper of {an}, and that's for {what}.",
         f"{bn} has run down {an} for {what}. {gap.capitalize()} back and looking for a lane.",
         f"Good battle for {what}: {an} out front, {bn} looking high, looking low.",
-        f"{bn} is all over {an} for {what}, {gap} between them." if (e.data.get("gap") or 9) * _speed_ms(w.tr)
-        / CAR_LENGTH_M <= 3 else f"{bn} is {gap} back of {an} for {what}, and coming.",
+        f"{bn} is all over {an} for {what}, {gap} between them." if car_lengths(w.tr, e.data.get("gap") or 9) <= 3 else f"{bn} is {gap} back of {an} for {what}, and coming.",
     ], [
         f"{bn} is taking the air off {an}'s spoiler. That makes {an} loose getting in.",
         f"Dirty air is the problem for {bn}. Get that close and the front end just washes out.",
@@ -831,7 +829,9 @@ def ev_stopped(w, e, now):
 def ev_recovered(w, e, now):
     a = e.cars[0]
     pos = e.data.get("pos", 0)
-    return [Line(LEAD, w.pick("nas_rec", [f"{w.n(a, now)} gets it refired and going again, down to {place(pos)}.",
+    was = e.data.get("was") or 0
+    down = f", down to {place(pos)}" if was and pos > was else f", still {place(pos)}" if pos == was else ""
+    return [Line(LEAD, w.pick("nas_rec", [f"{w.n(a, now)} gets it refired and going again{down}.",
                                            f"{w.n(a, now)} is rolling again, now {place(pos)}."]), 1),
             Line(ANALYST, w.pick("nas_rec_a", [
                 "At least they're going. Get it to pit road and let the crew look it over.",
@@ -1181,7 +1181,7 @@ def _check_in(w, now):
     p = tr.pos_of(me.id)
     ahead = tr.at(p - 1) if p > 1 else None
     out = [Line(LEAD, w.pick("nas_ci", [f"Let's check in on {nn(w, me.id, now)}, running {place(p)}.",
-                                         f"{w.n(me.id, now)} is up to {place(p)}." if p <= 10 else
+                                         f"{w.n(me.id, now)} is up to {place(p)}." if me.grid and p < me.grid else
                                          f"{w.n(me.id, now)} running {place(p)} right now."]), 1)]
     if ahead and me.interval is not None:
         out.append(Line(ANALYST, w.pick("nas_ci_a", [

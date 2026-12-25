@@ -1069,7 +1069,6 @@ class SettingsWindow:
                         "Forza Motorsport, Forza Horizon 5 and 4, Assetto Corsa without CrewChiefEx. Rally stages: EA SPORTS WRC, DiRT Rally 2.0, AC Rally. The Guide has the "
                         "one-time game settings.", span=3)
         r = 8
-        self.hotkey_vars = {}
         for act in hotkeys.ACTIONS:
             self.row(f, r, hotkeys.ACTION_LABEL[act], self._hotkey_row(f, act, cfg))
             r += 1
@@ -1199,7 +1198,6 @@ class SettingsWindow:
         self.fine_btn.grid(row=2, column=1, sticky="w", pady=(0, 6))
         d = self.fine = ttk.Frame(box, style="Card.TFrame")
         d.columnconfigure(1, weight=1)
-        self._fine_cols = d
         self.row(d, 0, "How chatty", self.radios(d, "chatter", CHATTER_LABELS, cfg), sticky="w")
         self.row(d, 1, "Follow", self.radios(d, "focus", FOCUS_LABELS, cfg), sticky="w")
         self.row(d, 2, "Personality", self.radios(d, "booth_tone", TONE_LABELS, cfg), sticky="w")

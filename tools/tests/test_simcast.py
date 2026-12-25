@@ -8,7 +8,7 @@ import sys
 
 import tempfile
 
-from _common import REPO, check, done
+from _common import REPO, check, done, races
 
 os.environ["APPDATA"] = tempfile.mkdtemp(prefix="simcast-test-")
 for _k in ("OPENAI_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY"):
@@ -249,6 +249,8 @@ while t < 240:
     t += 1 / 20
 w, said = quiet_spell(trq)
 check(len(said) > 35, f"stories: the booth keeps talking through a quiet race ({len(said)} lines)")
+again = [t for i, (t, ln) in enumerate(said) if any(ln.text == x.text for _, x in said[max(0, i - 12):i])]
+check(not again, f"stories: without saying the same thing over and over ({again})")
 check(any(st.kind == "battle" for st in w.stories.values()) or said, "stories: a battle thread gets opened")
 fl = [ln.who for _, ln in said if ln.who in ("lead", "analyst")]
 best = run = 1
@@ -318,10 +320,7 @@ check(not [ln.text for ln in sp if "Mia" in ln.text or ln.who == "pit"],
       "pit lane: with the reporter switched off, nobody throws to them")
 
 # side conversations: the booth drifts into them between stories, never the same one twice in a race
-asides = []
-for sd in (3, 7, 11):
-    cast = headless_run(laps=8, seed=sd, log=lambda m: None)
-    asides.append(set(cast.director.writer.asides_done))
+asides = [set(r["asides"]) for r in races([dict(laps=8, seed=sd) for sd in (3, 7, 11)])]
 check(sum(len(a) for a in asides) >= 3, f"asides: side conversations come up in a race ({asides})")
 check(all(len(a) <= 11 for a in asides), "asides: each one at most once per race")
 
@@ -1071,17 +1070,18 @@ check("a proper television booth" in prompt and "no swearing" in prompt, "person
 from simcast import banter  # noqa: E402
 SWEARS = ("bloody", "hell", "shit", "damn", "sod ", "f...", "jesus")
 loud_said, clean_said = [], []
-for sd in range(4):
-    c = headless_run(laps=8, seed=sd, cfg=dict(booth_tone="unhinged", swearing=True, banter="lots",
-                                               race_sponsor="Acme Oil"), log=lambda m: None)
-    loud_said += [ln.text for _, ln in c.audio.spoken]
-    c = headless_run(laps=8, seed=sd, cfg=dict(booth_tone="unhinged", swearing=False, banter="lots"), log=lambda m: None)
-    clean_said += [ln.text for _, ln in c.audio.spoken]
+loud = dict(booth_tone="unhinged", swearing=True, banter="lots", race_sponsor="Acme Oil")
+clean = dict(booth_tone="unhinged", swearing=False, banter="lots")
+ran = races([dict(laps=8, seed=sd, cfg=cf) for cf in (loud, clean) for sd in range(4)])
+for r in ran[:4]:
+    loud_said += [text for _, text, _, _ in r["lines"]]
+for r in ran[4:]:
+    clean_said += [text for _, text, _, _ in r["lines"]]
+moods = [mood for _, _, _, mood in ran[-1]["lines"]]
 outb = {t.split("{")[0][:18] for _, _, _, t in banter.OUTBURSTS}
 check(any(any(t.startswith(o) for o in outb if o) for t in loud_said), "personality: the unhinged booth has outbursts")
-check(any(ln.mood for _, ln in c.audio.spoken), "emotion: the instant lines carry a mood")
-check(any(ln.mood == "angry" or ln.mood == "gutted" for sd in range(1) for _, ln in c.audio.spoken) or
-      any(ln.mood in ("shocked", "thrilled") for _, ln in c.audio.spoken), "emotion: the big moments sound like it")
+check(any(moods), "emotion: the instant lines carry a mood")
+check(any(m in ("angry", "gutted", "shocked", "thrilled") for m in moods), "emotion: the big moments sound like it")
 from simcast import audio as audio_mod  # noqa: E402
 from simcast.writer import Line as _L  # noqa: E402
 calm_p = audio_mod._prosody(_L("lead", "x", 1, "gutted"), {"booth_tone": "broadcast"})
@@ -1109,7 +1109,7 @@ booth.sync = True
 headless_run(laps=3, seed=3, booth=booth, cfg=nm, log=lambda m: None)
 check(any('EVENT: this race is called "2026 Las Vegas Grand Prix" and it\'s being run at' in m["content"] for c_ in calls for m in c_),
       "race name: reaches the AI booth")
-w = c.director.writer
+w = headless_run(laps=3, seed=3, cfg=clean, log=lambda m: None).director.writer
 check(persona.car_make("GT3 #12") == "" and persona.car_make("LMP2") == "", "sponsors: a class isn't a make")
 w.cfg = dict(w.cfg, race_sponsor="Acme Oil", banter="lots")
 reads = []
@@ -1537,7 +1537,7 @@ rpath = rr.director.recap_path
 check(rpath and os.path.exists(rpath), f"recap: written after the race ({rpath})")
 rtext = open(rpath, encoding="utf-8").read() if rpath else ""
 chap = rtext.split("```")[1].strip().splitlines() if "```" in rtext else []
-check(chap and chap[0] == "0:00 Lights out" and chap[-1].endswith("The finish") and len(chap) >= 3,
+check(chap and chap[:2] == ["0:00 Before the race", "1:30 Lights out"] and chap[-1].endswith("The finish") and len(chap) >= 3,
       f"recap: YouTube chapters from 0:00 to the finish ({chap})")
 secs = []
 for c in chap:

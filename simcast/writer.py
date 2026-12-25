@@ -19,11 +19,13 @@ from .history import spoilers_allowed
 from .race import CAUTION_FLAGS, call_name
 
 LEAD, ANALYST, PIT = "lead", "analyst", "pit"
+RACING_STORIES = ("battle", "trend", "stretch", "charge")     # on hold behind the safety car
 THREAD_GAP = 6.0         # seconds before a running conversation is moved on a beat
 THREAD_TTL = 75.0        # a story left alone this long is dropped rather than half-finished
 THREAD_MAX = 5           # conversations running at once
 THREAD_BEATS = 4         # beats before a story is paid off
 FLOOR_MAX = 3            # lines one voice may hold the floor before the other breaks in
+REPEAT_AFTER = 12                # lines before the booth may say the same thing again, when there's nothing new
 PAIR_TTL = 60.0          # a fight just called out is left that long before it is worked again
 BREAKS = {               # the line that breaks a run: the other voice gets a word in, the way people do
     ANALYST: ["Busy, isn't it?", "Yes, and look at this.", "Hard to keep up with.", "Right, and there's more."],
@@ -52,9 +54,6 @@ class Line:
     text: str
     energy: int = 1          # 0 calm, 1 engaged, 2 excited, 3 the big moments
     mood: str = ""           # how it's said: excited, angry, gutted, ... (persona.MOODS); "" lets the energy decide
-
-    def as_dict(self):
-        return {"who": self.who, "text": self.text, "energy": self.energy, "mood": self.mood}
 
 
 _ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
@@ -328,18 +327,22 @@ class Writer(BanterMixin):
             self.floor_run = self.floor_run + 1 if line.who == self.floor_who else 1
             self.floor_who = line.who
 
+    def _as_said(self, text):
+        """The text as it goes out: whole sentences, in the broadcast's own words."""
+        if getattr(self.tr, "nascar", False) or getattr(self.tr, "nascar_words", False):
+            from .nascar import vocab
+            text = vocab(text, self.tr.track)
+        return _sentences(text)
+
     def floor(self, lines):
         """No voice holds the floor for long: where one would run on past FLOOR_MAX lines, the other breaks in on
         what has been said, so a stack of calls still lands as two people at a microphone. Booking is left to
         book(), called once the lines are actually queued."""
         out, who, run = [], self.floor_who, self.floor_run
-        vocab = None
-        if getattr(self.tr, "nascar", False) or getattr(self.tr, "nascar_words", False):
-            from .nascar import vocab
         for ln in lines or []:
             if not ln:
                 continue
-            ln = Line(ln.who, _sentences(vocab(ln.text, self.tr.track) if vocab else ln.text), ln.energy, ln.mood)
+            ln = Line(ln.who, self._as_said(ln.text), ln.energy, ln.mood)
             if ln.who in (LEAD, ANALYST) and ln.who == who and run >= FLOOR_MAX:
                 other = ANALYST if ln.who == LEAD else LEAD
                 out.append(Line(other, self.pick("brk_" + other, BREAKS[other]), 1))
@@ -798,7 +801,7 @@ class Writer(BanterMixin):
             ]), 2),
             Line(ANALYST, self.pick("ovt_vs_me_a", [
                 f"{bn} had the place and lost it. That's going to hurt.",
-                f"Straight back past. {bn} will want another go at that.",
+                f"And {an} is away. {bn} will want another go at that.",
             ]), 1)]
         long_fight = d.get("battle_len", 0) >= 60
         if long_fight:
@@ -1375,6 +1378,8 @@ class Writer(BanterMixin):
             ]), 2 if quali else 1)]
         if c and c.player:
             return [Line(LEAD, f"{self.n(a, now)} improves, a {t}, that's {place(d.get('pos', 0))}.", 2)]
+        if d.get("was") == d.get("pos"):
+            return [Line(LEAD, f"{self.n(a, now)} finds some time, a {t}, but stays {place(d.get('pos', 0))}.", 1)]
         return [Line(LEAD, self.pick("q", [
             f"{self.n(a, now)} improves to {place(d.get('pos', 0))}, a {t}.",
             f"A {t} for {self.n(a, now)}, up to {place(d.get('pos', 0))}.",
@@ -1758,7 +1763,7 @@ class Writer(BanterMixin):
             if lines:
                 return self.floor(lines)
         raw = self._due_call(now) or self._beat(now, focus) or self._aside(now, focus) or self._open(now, focus)
-        lines = self._fresh(raw) or self._fresh(raw, 8) or raw
+        lines = self._fresh(raw) or self._fresh(raw, REPEAT_AFTER)
         if lines:
             return self.floor(lines)
         weights = {"order": 2, "battle": 3, "player": 3 if focus != "field" else 1, "pace": 1.5,
@@ -1770,7 +1775,7 @@ class Writer(BanterMixin):
         opts.sort(key=lambda k: -weights[k] * self.rng.random())
         for k in opts:
             raw = getattr(self, "_f_" + k)(now)
-            lines = self._fresh(raw) or self._fresh(raw, 8) or raw
+            lines = self._fresh(raw) or self._fresh(raw, REPEAT_AFTER)
             if lines:
                 return self.floor(lines)
         return []
@@ -1778,7 +1783,9 @@ class Writer(BanterMixin):
     def _fresh(self, lines, depth=60):
         """Drop anything in the last few lines: a booth that repeats itself sounds like a loop."""
         recent = set(list(self._said)[-depth:])
-        return [ln for ln in (lines or []) if ln and ln.text not in recent]
+        if lines and lines[0] and self._as_said(lines[0].text) in recent:
+            return []                                        # the reply to it makes no sense on its own
+        return [ln for ln in (lines or []) if ln and self._as_said(ln.text) not in recent]
 
     def _f_order(self, now):
         tr = self.tr
@@ -1907,12 +1914,16 @@ class Writer(BanterMixin):
                 return f"You are following {self.n(c.id)}, on a charge up to {place(tr.pos_of(c.id))}."
         if st.kind == "pits":
             n = len([x for x in tr.cars.values() if not x.gone and not x.pits])
-            return f"The pit cycle is still running, {plural(n, 'car')} still to come in."
+            return f"The pit cycle is still running, {plural(n, 'car')} still to come in." if n else ""
         if st.kind == "player":
             me = tr.player()
             if me:
                 return f"You are talking through {self.n(me.id)}'s afternoon, running {place(tr.pos_of(me.id))}."
         return ""
+
+    def neutral(self):
+        """Is the race behind the safety car or under a full yellow? Then nobody is fighting or pulling away."""
+        return getattr(self.tr, "flag", None) in CAUTION_FLAGS
 
     def _threaded(self, kind, key, now=None, window=PAIR_TTL):
         """Is this already a conversation, or has it just been on air?"""
@@ -1924,6 +1935,9 @@ class Writer(BanterMixin):
     def _beat(self, now, focus) -> list:
         """Move the oldest live conversation on a beat. Empty if none is due."""
         for key, st in sorted(self.stories.items(), key=lambda kv: kv[1].last):
+            if self.neutral() and st.kind in RACING_STORIES:
+                del self.stories[key]
+                continue
             if now - st.last < THREAD_GAP:
                 continue
             maker = getattr(self, "_beat_" + st.kind, None)
@@ -1984,6 +1998,8 @@ class Writer(BanterMixin):
                          (2.5 if self.last_kind == "battle" else 1.2), "trend", "x"))
         if self._pitting(now) and not self._threaded("pits", "cycle", now, 12.0) and self.chance(0.5):
             opts.append((4.5 + (9.0 if focus == "me" else 0.0), "pits", "cycle"))
+        if self.neutral():
+            opts = [o for o in opts if o[1] not in RACING_STORIES]
         if not opts:
             return None
         opts.sort(key=lambda o: -o[0] * (0.75 + self.rng.random() * 0.5))
@@ -2425,12 +2441,21 @@ class Writer(BanterMixin):
             return [Line(me, self._addr(you, q), 1), Line(you, read, 1)], False
 
         if gap < 0.4:
-            txt = self.pick("th_b_tight", [
+            near = gap
+            if getattr(self.tr, "nascar", False):              # two tenths at 180 mph is a good few car lengths
+                from . import nascar
+                near = nascar.car_lengths(self.tr, gap) / 10
+            txt = self.pick("th_b_tight", ([
                 f"Look at that, {self.gw(gap)} in it, {bn} is virtually alongside.",
                 f"Nothing at all between them now! {bn} is right there.",
                 f"{bn} on the back of {an}, {self.gw(gap)}. Barely a car's width in it.",
+            ] if near < 0.15 else [
+                f"{bn} is all over the back of {an} now, {self.gw(gap)}.",
                 f"Right on {an}'s gearbox, {self.gw(gap)}. {an} must know.",
-            ])
+            ] if near < 0.4 else [
+                f"{bn} is closing in on {an}, {self.gw(gap)} back now.",
+                f"{self.gw(gap).capitalize()} from {an} back to {bn}.",
+            ]))
             reply = self.pick("th_b_tight_a", [
                 f"And that's where it goes wrong for the car in front. One lock-up and {bn} is through.",
                 f"{an} can't cover both sides for ever. Something's got to give.",
@@ -2680,18 +2705,31 @@ class Writer(BanterMixin):
                 ]), 1),
             ]
         elif p <= 3:
+            _, gb = self._behind(me.id)
+            close = (p > 1 and me.interval is not None and me.interval < 3.0) or (gb is not None and gb < 3.0)
             parts = [
-                Line(LEAD, f"And {nm} is {place(p)}, right in the fight at the front now."),
+                Line(LEAD, f"And {nm} is {place(p)}, right in the fight at the front now." if close else
+                     self.pick("th_pl_clear", [f"And {nm} is {place(p)}, with some clear road around them.",
+                                               f"{place(p).capitalize()} for {nm} at the moment.",
+                                               f"As for {nm}, that's {place(p)}, and nobody close."])),
                 Line(ANALYST, self.pick("th_pl_front", [
                     f"Hold this together and that's a big afternoon for {nm}.",
-                    f"{place(p)} and looking settled. Just keep it clean.",
+                    f"{place(p).capitalize()} and looking settled. Just keep it clean.",
+                    f"No need for {nm} to take a risk from there.",
+                    "All about rhythm from here. Hit the marks, bring it home.",
                 ]), 1),
             ]
         else:
+            ld, n = self.tr.leader(), self.tr.race_laps
+            early = not (n and ld and ld.laps > n / 2)
             parts = [
-                Line(LEAD, f"{nm} is running {place(p)}."),
-                Line(ANALYST, self.pick("th_pl_mid", [
-                    f"Nothing wrong with that, {self.lead_name}. It's a long race and the stops haven't shaken out.",
+                Line(LEAD, self.pick("th_pl_where", [f"{nm} is running {place(p)}.", f"{place(p).capitalize()} for {nm} at the moment.",
+                                                     f"As for {nm}, that's {place(p)}."])),
+                Line(ANALYST, self.pick("th_pl_mid", ([
+                    f"Nothing wrong with that, {self.lead_name}. It's a long race and there's plenty of it left.",
+                ] if early else [
+                    f"Not much time left to do anything about it, either, {self.lead_name}.",
+                ]) + [
                     f"A quiet afternoon so far. {nm} will want more than this.",
                 ]), 1),
             ]
@@ -2702,7 +2740,7 @@ class Writer(BanterMixin):
         if me is None or me.gone:
             return [], True
         p = self.tr.pos_of(me.id)
-        if st.beat >= 2 or p == st.mark:
+        if st.beat >= 2 or p >= st.mark:                        # (a place lost is no progress)
             return [], True
         st.mark = float(p)
         return [Line(LEAD, f"And now {place(p)} for {self.n(me.id, now)}."),
@@ -2728,7 +2766,8 @@ class Writer(BanterMixin):
             return ("pits", "cycle"), float(n_still), [
                 Line(LEAD, f"In the pit lane, {self.n(c.id, now)} is on the stops."),
                 Line(ANALYST, f"And {plural(n_still, 'car')} still to come in. A stop can make or break an "
-                              "afternoon from here."),
+                              "afternoon from here." if n_still else
+                              "And that's everybody been in now. No more waiting to see who gambled."),
             ]
         others = [x for x in innow[1:4]]
         busy = (f" {self.n(others[0].id, now)} is in as well" + (f", and {self.n(others[1].id, now)}" if len(others) > 1
@@ -2739,12 +2778,15 @@ class Writer(BanterMixin):
                 f"{self.pit_name}, it's getting busy where you are.",
                 f"The stops are starting to shape this. {self.pit_name}?",
             ])),
-            Line(PIT, f"{self.n(c.id, now)} is on the stop right now.{busy} "
-                      f"{plural(n_still, 'car')} still to come in."),
+            Line(PIT, f"{self.n(c.id, now)} is on the stop right now.{busy} " +
+                      (f"{plural(n_still, 'car')} still to come in." if n_still else "That's everybody in now.")),
             Line(ANALYST, self.pick("pits_open_a", [
                 f"And that's where it gets interesting, {self.pit_name}. Stay out longer and you might jump people, "
                 "or you might fall into traffic.",
                 "This is the bit of the race where you win or lose it without anyone overtaking.",
+            ]) if n_still else self.pick("pits_open_in", [
+                "So now it's the real order out there. Whoever's ahead has to be passed on the track.",
+                f"Then that's the strategy played out, {self.pit_name}. The rest is down to the drivers.",
             ]), 1),
         ]
 
@@ -2767,9 +2809,11 @@ class Writer(BanterMixin):
         if not innow and st.beat >= 2:
             return [], True
         if not self._mia:
-            if not innow:
+            told = st.__dict__.setdefault("told", set())
+            c = next((x for x in innow if (x.id, x.pits) not in told), None)
+            if c is None:                                # nobody new in the lane since the last time
                 return [], False
-            c = innow[0]
+            told.add((c.id, c.pits))
             return [Line(pv, f"Now {self.n(c.id, now)} on the stops. {plural(len(still), 'car')} left to come in.", 1),
                     Line(ANALYST, "This needs to be tidy. The lane is busy.")], False
         long_one = min(still, key=lambda x: tr.pos_of(x.id))
@@ -2835,7 +2879,9 @@ class Writer(BanterMixin):
         p = tr.pos_of(me.id)
         ahead = tr.at(p - 1)
         behind, gb = self._behind(me.id)
-        bits = [f"{self.n(me.id, now)} is running {place(p)}"]
+        who_ = self.n(me.id, now)
+        bits = [self.pick("player_line", [f"{who_} is running {place(p)}", f"It's {place(p)} for {who_}",
+                                          f"{who_} is in {place(p)}"])]
         if ahead and me.interval is not None:
             bits.append(f"{self.gw(me.interval)} behind {self.n(ahead.id, now)}")
         if behind and gb is not None and gb < 3:
@@ -2861,25 +2907,28 @@ class Writer(BanterMixin):
 
     def _f_pace(self, now):
         tr = self.tr
-        laps = [(c.last, c) for c in tr.cars.values() if c.last and not c.gone and not c.in_pit and len(c.laps_timed) >= 1]
+        if self.neutral():
+            return []
+        laps = [(c.last, c) for c in tr.cars.values() if c.last and not c.gone and not c.in_pit and      # (racing laps:
+                c.laps_timed and c.laps_timed[-1] == c.last]                          # no stop or safety car in them)
         if len(laps) < 3:
             return []
         laps.sort(key=lambda x: x[0])
-        t, c = laps[0]
-        if now - c.mentioned < 25:
-            t, c = laps[1]
         out, told = [], getattr(self, "_pace_told", set())
-        for t, c in laps:
+        for i, (t, c) in enumerate(laps):
+            who = self.n(c.id, now)
             txt = self.pick("f_pace", [
-                f"Quickest out there on the last lap was {self.n(c.id, now)}, a {self.ltw(t)}.",
-                f"Interesting, {self.n(c.id, now)} is putting in some quick laps, a {self.ltw(t)} that last one.",
+                f"Quickest out there on the last lap was {who}, a {self.ltw(t)}.",
+                f"Interesting, {who} is putting in some quick laps, a {self.ltw(t)} that last one.",
+            ]) if i == 0 else self.pick("f_pace_rest", [
+                f"{who}, running {place(tr.pos_of(c.id))}, did a {self.ltw(t)} last time around.",
+                f"A {self.ltw(t)} on the last lap for {who}, in {place(tr.pos_of(c.id))}.",
             ])
             if txt not in told:
                 out.append(Line(ANALYST, txt, 1))
                 break
         if not out:
-            t, c = laps[0]
-            out.append(Line(ANALYST, f"Quickest out there on the last lap was {self.n(c.id, now)}, a {self.ltw(t)}.", 1))
+            return []
         told.add(out[0].text)
         self._pace_told = told
         if tr.fastest and tr.fastest[1] != c.id:
@@ -2937,8 +2986,8 @@ class Writer(BanterMixin):
             return []
         return [Line(ANALYST, self.pick("grid", [
             f"{self.n(p1.id, now)} and {self.n(p2.id, now)} on the front row. The run to the first corner will be fascinating.",
-            "The cars are on the grid. Not long now, everyone's just waiting for the lights.",
-        ]), 1)]
+        ] + (["The cars are on the grid. Not long now, everyone's just waiting for the lights."]
+             if getattr(tr, "on_grid", False) and not getattr(tr, "_held", False) else [])), 1)]
 
     def _filler_quali(self, now):
         tr = self.tr

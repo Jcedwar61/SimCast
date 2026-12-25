@@ -115,10 +115,15 @@ class Frame:
     tyre: Optional[str] = None            # the player's tyre compound, as the sim names it
     incidents: Optional[int] = None       # the player's incident points (iRacing)
     field: Optional[list] = None          # every car in the session: see field_entry()
+    formation: Optional[bool] = None      # a race: still before the start (grid, formation lap)? None: the sim doesn't say
     sim_events: Optional[list] = None     # race events the sim itself reports (F1: overtakes, fastest lap, ...)
     track_type: Optional[str] = None      # iRacing: 'road course', 'short oval', 'super speedway', 'dirt oval', ...
     track_folder: str = ""                # Assetto Corsa: the track's folder and layout as the game has them
     track_layout: str = ""                # (track is the name said on air): Historic Roster matches on these
+
+
+def _lap_time(x):
+    return float(x) if x is not None and 10.0 < x < 3600.0 else None
 
 
 def field_entry(cid, name, car, position, laps, pct, in_pit=False, last=None, best=None, status=None, pits=None,
@@ -127,12 +132,10 @@ def field_entry(cid, name, car, position, laps, pct, in_pit=False, last=None, be
     """One car of Frame.field, the whole grid, for SimCast's commentary. Times in seconds (None when the sim doesn't
     say or the value isn't believable), pct is the fraction of the current lap, laps the laps completed, status one of
     None/'running', 'finished', 'dnf', 'dsq'. Kept small and plain so a capture or a test can build one by hand."""
-    def t(x):
-        return float(x) if x is not None and 10.0 < x < 3600.0 else None
     return {"id": cid, "name": (name or "").strip() or f"Car {cid}", "car": car or "", "cls": cls or "",
             "position": max(0, int(position or 0)), "laps": max(0, int(laps or 0)),
             "pct": float(pct) % 1.0 if pct is not None and math.isfinite(pct) else 0.0, "in_pit": bool(in_pit),
-            "last": t(last), "best": t(best), "status": status, "pits": pits, "player": bool(player),
+            "last": _lap_time(last), "best": _lap_time(best), "status": status, "pits": pits, "player": bool(player),
             "speed": float(speed) if speed is not None and 0.0 <= speed < 600.0 else None,
             "number": str(number).strip("# ") if number not in (None, "") else None, "team": team or None,
             "incidents": int(incidents) if isinstance(incidents, (int, float)) and 0 <= incidents < 1000 else None,
@@ -523,6 +526,8 @@ class ACReader(Reader):
                 fr.sim_events = evs
             if bc.session.get("type"):
                 fr.session = bc.session["type"]
+                if fr.session == "race" and bc.session.get("phase"):
+                    fr.formation = bc.session["phase"] < 5     # 3: formation lap, 5: the session itself
 
     def _crewchief(self, fr, best_ms, last_ms):
         """Other cars come from the CrewChiefEx AC app (apps/python/CrewChiefEx, on in Content Manager > Settings >
@@ -893,6 +898,8 @@ class _RF2Family(Reader):
         fr.position, fr.cars = my_plc, max(0, _i(sc_info, 104))
         finish_st = _U_b(veh, 103)[0]
         game_phase = sc_info[108]
+        if fr.session == "race" and game_phase <= 8:           # 3: formation lap, 4: the lights, 5: green
+            fr.formation = game_phase < 5
         fr.race_over = bool(fr.session == "race" and (
             finish_st == 1 or game_phase == 8 or (fr.race_laps > 0 and fr.laps_done >= fr.race_laps)
         ))
@@ -1675,6 +1682,8 @@ class IRacingReader(Reader):
         fr.time_left = tleft if (tleft is not None and 0 < tleft < 86400 and not fr.race_laps) else None
         # State 5 is the chequered flag for the leader; everyone else is still racing until they cross the line.
         state = (g("SessionState", 0) or 0) if ses["type"] == "race" else 0
+        if state:
+            fr.formation = state < 4                           # in the car, warm-up, parade laps; then racing
         if state < 5:
             self._chk_lap = None
         elif self._chk_lap is None:

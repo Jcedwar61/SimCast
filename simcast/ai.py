@@ -621,7 +621,6 @@ def react_task(event_text, said, speaker="Ben", other="Kate"):
             f"call on record, say who called it. Two lines, {other} first, then {speaker}. Don't repeat the line itself.")
 
 
-FILLER_SHAPES = ("story", "question", "debate", "callback", "pit", "aside", "tangent", "sponsor")
 BANTER_EXTRA = {"rare": 0, "normal": 1, "lots": 4}     # extra tangents in the mix, per the 'Random chat' setting
 
 

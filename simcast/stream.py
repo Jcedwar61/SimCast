@@ -242,10 +242,13 @@ class TwitchChat:
                 self.connected_to = ""
                 time.sleep(2.0)
                 continue
+            t0 = time.monotonic()
             try:
                 self._session(chan)
                 delay = 2.0
             except Exception as e:
+                if time.monotonic() - t0 > 60:                   # it was connected: a new problem, not the same one
+                    delay = 2.0
                 self.connected_to = ""
                 self.log(f"Twitch chat: {type(e).__name__}: {e}; trying again in {int(delay)} s")
                 time.sleep(delay)

@@ -20,7 +20,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import queue
 import re
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -103,6 +105,50 @@ class OpenAIReplyError(RuntimeError):
     """The AI answered, but with nothing usable (empty, cut off, refused or filtered). The message is speakable."""
 
 
+class OpenAITooSlow(OpenAIReplyError):
+    """The AI is connected but the reply isn't coming in time."""
+
+
+class Paced:
+    """Go through items() on a thread of its own, with a limit on how long that may take: first seconds until
+    flowing() is called, total seconds after that. A request's own timeout doesn't do: a provider that is busy keeps
+    the line open with signs of life that never reach us, for minutes."""
+
+    def __init__(self, name, items, first, total):
+        self.name, self.t0, self.total = name, time.monotonic(), max(first, total)
+        self.end = self.t0 + first
+        self.q, self.dropped = queue.SimpleQueue(), False
+        threading.Thread(target=self._run, args=(items,), daemon=True, name="ai-reply").start()
+
+    def _run(self, items):
+        try:
+            for x in items():
+                if self.dropped:
+                    return
+                self.q.put((x, None))
+            self.q.put((None, StopIteration()))
+        except BaseException as e:
+            self.q.put((None, e))
+
+    def flowing(self):
+        self.end = self.t0 + self.total
+
+    def __iter__(self):
+        try:
+            while True:
+                try:
+                    x, e = self.q.get(timeout=max(0.0, self.end - time.monotonic()))
+                except queue.Empty:
+                    raise OpenAITooSlow(f"{self.name} is answering too slowly.") from None
+                if isinstance(e, StopIteration):
+                    return
+                if e is not None:
+                    raise e
+                yield x
+        finally:
+            self.dropped = True
+
+
 def free_first(cfg):
     return bool((cfg or {}).get("ai_free_first", True))
 
@@ -179,8 +225,27 @@ def _retry_after(e):
     return max(1.0, float(m.group(1) or m.group(2))) if m else None
 
 
+def _down(e):
+    """Is it the provider that can't be reached or doesn't get round to answering, rather than this one model?"""
+    if isinstance(e, OpenAITooSlow):
+        return True
+    for sdk in ("openai", "anthropic"):
+        m = sys.modules.get(sdk)
+        if m is not None and isinstance(e, m.APIConnectionError):       # (a timeout is one too)
+            return True
+    return False
+
+
 def _rest(cfg, p, model, e):
-    """This model can't answer now: leave it alone for a while."""
+    """This model can't answer now: leave it alone for a while (all the provider's, when it's the provider)."""
+    if _down(e):
+        for m in _models_for(cfg, p):
+            if m != model:
+                _rest_one(cfg, p, m, e)
+    _rest_one(cfg, p, model, e)
+
+
+def _rest_one(cfg, p, model, e):
     k = (p, _fp(ai_key(cfg, p)), model)
     with _REST_LOCK:
         n = _REST.get(k, (0, 0))[1] + 1
@@ -361,7 +426,7 @@ def _out_of_credit(e):
 def _ai_transient(e):
     """A failure worth retrying on another provider: network, timeout, rate limit, no credit or a server-side error."""
     from . import claude
-    if _out_of_credit(e) or claude.transient(e):
+    if _out_of_credit(e) or claude.transient(e) or isinstance(e, OpenAITooSlow):
         return True
     try:
         import openai
@@ -377,15 +442,18 @@ def _moves_on(e, free):
 
 
 def _ask(cfg, one, timeout):
-    """Try route(cfg) in turn: one(provider, model, timeout, retries) -> reply. The whole search gets twice the time
-    one request does: past that the moment has gone. A failure carries .ai_provider (who failed last), so the
-    explanation names the right one."""
+    """Try route(cfg) in turn: one(provider, model, timeout, retries, wait) -> reply, wait being how long it may go
+    on without a word. The whole search gets twice the time one request does: past that the moment has gone. A
+    provider that can't be reached isn't asked again for its other models. A failure carries .ai_provider (who
+    failed last), so the explanation names the right one."""
     todo, end = route(cfg), _clock() + 2 * timeout
-    for i, (p, model) in enumerate(todo):
-        free, last = is_free(cfg, p), i == len(todo) - 1
+    while todo:
+        p, model = todo.pop(0)
+        free, last = is_free(cfg, p), not todo
         try:
             left = max(2.0, min(timeout, end - _clock()))
-            text = one(p, model, left, 0 if free or not last else 1)    # with someone else to ask, don't ask twice
+            # with someone else to ask, don't ask twice, nor wait as long
+            text = one(p, model, left, 0 if free or not last else 1, max(left, end - _clock()) if last else left)
             _answered(cfg, p, model)
             return text
         except Exception as e:
@@ -396,16 +464,21 @@ def _ask(cfg, one, timeout):
             if not _moves_on(e, free):
                 raise
             _rest(cfg, p, model, e)
-            if last or _clock() > end - 1.0 or getattr(e, "ai_partial", False):
+            if _down(e):
+                todo = [pm for pm in todo if pm[0] != p]
+            if not todo or _clock() > end - 1.0 or getattr(e, "ai_partial", False):
                 raise
 
 
 def ai_chat_ex(cfg, messages, max_tokens=300, timeout=20.0):
     """(reply, 'Provider model') from the main provider. With 'ai_fallback' on, a network, rate-limit, credit or
     server failure moves on to the other providers that have a key, so the booth keeps talking."""
-    text = _ask(cfg, lambda p, model, left, retries: openai_chat(
-        ai_key(cfg, p), model, messages, max_tokens=max_tokens, timeout=left, provider=p, retries=retries), timeout)
-    return text, last_label()
+    def one(p, model, left, retries, wait):
+        for text in Paced(AI_PROVIDERS[p]["name"], lambda: [openai_chat(
+                ai_key(cfg, p), model, messages, max_tokens=max_tokens, timeout=left, provider=p, retries=retries)],
+                          wait + 1.0, wait + 1.0):       # (its own timeout first: that says more)
+            return text
+    return _ask(cfg, one, timeout), last_label()
 
 
 def ai_chat(cfg, messages, max_tokens=300, timeout=20.0):
@@ -416,18 +489,18 @@ def ai_chat_stream(cfg, messages, on_text, max_tokens=300, timeout=20.0):
     """Like ai_chat, but the reply is streamed: on_text(piece) is called as it arrives, and the whole reply is
     returned at the end. If a provider fails before anything has arrived, the next is asked; if streaming itself is
     what doesn't work, the ordinary request is used instead."""
-    got = []
+    got, end = [], _clock() + 2 * timeout
 
     def emit(piece):
         got.append(piece)
         on_text(piece)
 
-    def one(p, model, left, retries):
+    def one(p, model, left, retries, wait):
         try:
             if p == "anthropic":
                 from . import claude
-                return claude.stream(ai_key(cfg, p), model, messages, emit, max(max_tokens, 600), left, retries=retries)
-            return _openai_stream(cfg, p, model, messages, emit, max_tokens, left, retries)
+                return claude.stream(ai_key(cfg, p), model, messages, emit, max(max_tokens, 600), left, retries, wait)
+            return _openai_stream(cfg, p, model, messages, emit, max_tokens, left, retries, wait)
         except Exception as e:
             if got:
                 e.ai_partial = True                  # half a reply already went out: don't ask again
@@ -435,14 +508,15 @@ def ai_chat_stream(cfg, messages, on_text, max_tokens=300, timeout=20.0):
     try:
         return _ask(cfg, one, timeout)
     except Exception as e:
-        if got or _ai_transient(e):
+        left = end - _clock()
+        if got or _ai_transient(e) or left < 2.0:
             raise
-        text = ai_chat(cfg, messages, max_tokens, timeout)
+        text = ai_chat(cfg, messages, max_tokens, min(timeout, left / 2))
         on_text(text)
         return text
 
 
-def _openai_stream(cfg, p, model, messages, emit, max_tokens, timeout, retries=1):
+def _openai_stream(cfg, p, model, messages, emit, max_tokens, timeout, retries=1, wait=None):
     import openai
     spec = AI_PROVIDERS[p]
     client = openai_client(ai_key(cfg, p), spec["base_url"]).with_options(timeout=timeout, max_retries=retries)
@@ -450,22 +524,26 @@ def _openai_stream(cfg, p, model, messages, emit, max_tokens, timeout, retries=1
     extra = {k: v for k, v in dict(spec["extra"], stream_options={"include_usage": True}).items()
              if (p, model, k) not in _NO_PARAM}
     kw = {"model": model, "messages": messages, "stream": True, spec["tokens"]: max(max_tokens, 600)}
-    while True:
+
+    def chunks():
+        while True:
+            try:
+                stream = client.chat.completions.create(**kw, **({"extra_body": extra} if extra else {}))
+                break
+            except openai.BadRequestError as e:
+                if "max_completion_tokens" in kw and _mct_unsupported(e):
+                    kw["max_tokens"] = kw.pop("max_completion_tokens")
+                elif not _drop_refused(e, extra, p, model):
+                    raise
         try:
-            stream = client.chat.completions.create(**kw, **({"extra_body": extra} if extra else {}))
-            break
-        except openai.BadRequestError as e:
-            if "max_completion_tokens" in kw and _mct_unsupported(e):
-                kw["max_tokens"] = kw.pop("max_completion_tokens")
-            elif not _drop_refused(e, extra, p, model):
-                raise
+            yield from stream
+        finally:
+            getattr(stream, "close", lambda: None)()
     got, usage, held = [], None, ""
     thinking = None                                       # None: not known yet, True: inside <think>, False: the reply
-    end = time.monotonic() + 2 * timeout                  # a stream that trickles never trips the request's timeout
-    for chunk in stream:
+    paced = Paced(spec["name"], chunks, wait or timeout, 2 * timeout)
+    for chunk in paced:
         usage = getattr(chunk, "usage", None) or usage
-        if time.monotonic() > end:
-            raise OpenAIReplyError(f"{spec['name']} is answering too slowly.")
         if not chunk.choices:
             continue
         piece = getattr(chunk.choices[0].delta, "content", None)
@@ -483,6 +561,7 @@ def _openai_stream(cfg, p, model, messages, emit, max_tokens, timeout, retries=1
                 continue
             if not piece:
                 continue
+        paced.flowing()
         got.append(piece)
         emit(piece)
     text = "".join(got).strip()
@@ -693,9 +772,6 @@ def detect_in_background(cfg, log=None):
 def detected(cfg, provider):
     with _DETECT_LOCK:
         return _DETECTED.get((provider, _fp(ai_key(cfg, provider))))
-
-
-PURPOSES = ("react", "convo")
 
 
 def _version(m):

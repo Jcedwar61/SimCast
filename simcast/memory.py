@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import threading
 import time
 
@@ -43,7 +44,7 @@ class Memory:
     # ------------------------------------------------------------------ file
     def _load(self):
         try:
-            with open(self.path, encoding="utf-8") as fh:
+            with open(self.path, encoding="utf-8-sig") as fh:
                 d = json.load(fh)
             if isinstance(d, dict):
                 for k in ("races", "incidents"):
@@ -56,7 +57,13 @@ class Memory:
         except FileNotFoundError:
             pass
         except Exception as e:
-            self.log(f"Memory unreadable ({e}); starting a fresh one.")
+            kept = ""
+            try:
+                shutil.copy2(self.path, self.path + ".bad")    # a season's worth: not lost to one bad write
+                kept = f" The old file is kept as {self.path}.bad."
+            except OSError:
+                pass
+            self.log(f"Memory unreadable ({e}); starting a fresh one.{kept}")
 
     def save(self):
         try:
